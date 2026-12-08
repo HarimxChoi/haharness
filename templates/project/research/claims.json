@@ -1,0 +1,5 @@
+{
+  "schema": "claims.v1",
+  "rules": "Agents may change only status and run_ids. Status values: open, supported, unsupported, unknown.",
+  "claims": []
+}

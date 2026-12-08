@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# Block commits that leak personal or secret material, and keep tests green.
+PY=$(command -v python3 || command -v python)
+"$PY" -B tools/check_sanitized.py . || exit 1
+"$PY" -B -m unittest discover -s tests -q || exit 1

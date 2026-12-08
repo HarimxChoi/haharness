@@ -1,0 +1,3 @@
+# One private term per line (project names, hostnames, handles). Copy to ~/.haharness/denylist.txt.
+# check_sanitized.py refuses to commit any file containing these terms.
+example-private-project

@@ -1,0 +1,14 @@
+{
+  "agents": ["claude", "codex"],
+  "modules": {"guards": true, "loop": true, "pending_todos": true, "evidence": false, "statusline": true, "tokens": true},
+  "instructions_mode": "block",
+  "codex": {"deep_profile": "deep", "deep_effort": "xhigh"},
+  "legacy": {
+    "hook_markers": ["old-hook-script-name"],
+    "disable_plugins": [],
+    "retire_skills": [],
+    "retire_commands": [],
+    "retire_agents": [],
+    "retire_paths": []
+  }
+}

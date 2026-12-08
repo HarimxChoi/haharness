@@ -1,0 +1,7 @@
+# Managed by haharness. Irreversible commands need an explicit, path-specific user approval.
+prefix_rule(pattern=["rclone", ["purge", "delete", "deletefile", "rmdirs", "sync", "dedupe", "cleanup"]], decision="forbidden", justification="Irreversible remote storage change; ask the user for path-specific approval.")
+prefix_rule(pattern=["git", "push", ["--force", "-f", "--force-with-lease"]], decision="forbidden", justification="History rewrite on a remote; ask the user.")
+prefix_rule(pattern=["git", "reset", "--hard"], decision="prompt", justification="Discards local work.")
+prefix_rule(pattern=["git", "clean", ["-fd", "-fdx", "-xdf"]], decision="prompt", justification="Deletes untracked files.")
+prefix_rule(pattern=["aws", "s3", ["rm", "rb"]], decision="forbidden", justification="Irreversible cloud storage deletion; ask the user.")
+prefix_rule(pattern=["gsutil", ["rm", "rb"]], decision="forbidden", justification="Irreversible cloud storage deletion; ask the user.")

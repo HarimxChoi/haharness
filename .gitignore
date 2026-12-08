@@ -1,0 +1,30 @@
+# Local state and secrets never belong in this repo
+.env
+.env.*
+*.local
+*.local.*
+/local.md
+/denylist.txt
+.haharness/
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Claude Code local overrides
+.claude/settings.local.json
+
+# Backups and logs
+*.bak
+*.bak.*
+*.log

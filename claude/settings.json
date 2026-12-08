@@ -1,0 +1,60 @@
+{
+  "permissions": {
+    "allow": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Bash(pytest *)",
+      "Bash(ls *)",
+      "Bash(pwd)",
+      "Bash(git status)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git branch --list *)",
+      "Bash(npm test)",
+      "Bash(rclone lsjson *)",
+      "Bash(rclone lsf *)",
+      "Bash(rclone size *)",
+      "Bash(rclone hashsum *)",
+      "Bash(rclone about *)"
+    ],
+    "deny": [
+      "Bash(rm -rf *)",
+      "Bash(rm -fr *)",
+      "Bash(sudo *)",
+      "Bash(git push --force *)",
+      "Bash(git push -f *)",
+      "Bash(git reset --hard *)",
+      "Bash(git clean -fd *)",
+      "Bash(git clean -fdx *)",
+      "Bash(chmod 777 *)",
+      "Bash(find * -delete)",
+      "Bash(npm publish *)",
+      "Bash(rclone purge *)",
+      "Bash(rclone delete *)",
+      "Bash(rclone deletefile *)",
+      "Bash(rclone sync *)",
+      "Bash(aws s3 rm *)",
+      "Bash(aws s3 rb *)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./secrets/**)",
+      "Read(**/*.pem)",
+      "Read(**/id_rsa*)",
+      "Read(**/id_ed25519*)"
+    ]
+  },
+  "includeCoAuthoredBy": false,
+  "respectGitignore": true,
+  "spinnerTipsEnabled": false,
+  "effortLevel": "medium",
+  "promptSuggestionEnabled": false,
+  "awaySummaryEnabled": false,
+  "skillOverrides": {
+    "commit-style": "user-invocable-only",
+    "recover-mode": "user-invocable-only",
+    "live-swe-reflection": "name-only",
+    "prevent-mode": "name-only"
+  }
+}
