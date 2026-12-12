@@ -9,7 +9,7 @@ The harness owns the scorer, the held-out data and the record; agents own ideas 
 
 ## Start a project
 
-Scaffold the layout with `python ~/.haharness/tools/new_project.py --profile research <dir>` (adds `AGENTS.md`, `CLAUDE.md`, `docs/target.md`, `docs/prereg/`, `docs/decisions.md`, `claims.json`, `runs/manifest.jsonl`, `eval/`, `tools/eval_gate.py`). Never overwrite existing files.
+Scaffold the layout with `python ~/.haharness/tools/new_project.py --profile research <dir>` (adds `AGENTS.md`, `CLAUDE.md`, `docs/target.md`, `docs/prereg/`, `docs/decisions.md`, `claims.json`, `runs/manifest.jsonl`, `eval/`, `tools/eval_gate.py`, and the runner and checks in `harness/`; see the `auto-loop` skill). Never overwrite existing files.
 
 ## Stages
 
@@ -31,7 +31,7 @@ Preregister each hypothesis in `docs/prereg/NN-<slug>.md` before its run: metric
 - Cascade: static and budget checks, then a cheap proxy, then the full metric.
 - Keep an archive (islands or a quality-diversity grid); skip near-duplicate edits before they spend GPU time.
 - Improve the agent's operators (debug, improve, combine) before tuning the search policy.
-- One worker per GPU, asynchronous, crash-safe queue, fixed time per run.
+- Run the search with `harness/run_queue.py`: crash-safe, fixed time per run, GPUs shared when runs are small and timing is not measured. Pair arms on the same seeds and judge them with `harness/compare.py`.
 - After three parameter-only tweaks in a row, try a structural change.
 - Score ideas before spending compute; the user vets idea batches and adds literature priors.
 - Report a seeds by iterations grid; rankings can flip with seed count and budget.
@@ -53,4 +53,4 @@ Preregister each hypothesis in `docs/prereg/NN-<slug>.md` before its run: metric
 4. Negative, mixed and failed results are retained in the record.
 5. Venue reporting items are covered: variability and how intervals were computed, total compute including failed runs, AI-use disclosure.
 
-Details, evidence and sources: [references/evidence.md](references/evidence.md).
+Details, evidence and sources: [references/evidence.md](references/evidence.md); large parallel searches: [references/parallel-search-evidence.md](references/parallel-search-evidence.md).

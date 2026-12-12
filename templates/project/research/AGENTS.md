@@ -24,3 +24,9 @@ Research project aiming at a published state of the art. Shared operator priors 
 - Keep negative, mixed and failed results.
 - Large artifacts live outside Git; record their content hashes in the run manifest.
 - Report compute for every run, including failed and exploratory ones.
+
+## Autonomous work
+- `harness.json` names lanes, limits, GPUs and checks; fill it in first. Use the `auto-loop` skill.
+- Queue experiments and agent tasks with `python harness/run_queue.py`; do not poll or wait in a conversation.
+- `python harness/verify.py` passes before anything is called done.
+- Agents do not edit `harness/`, `harness.json` or `runs/`.

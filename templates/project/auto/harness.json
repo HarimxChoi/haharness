@@ -1,0 +1,21 @@
+{
+  "schema": "harness.v1",
+  "agents": {},
+  "reviewers": {},
+  "lanes": [
+    {"id": "builder", "job": "<fill in: the one thing this lane changes>", "writes": ["<fill in: path>"]}
+  ],
+  "why_split": "",
+  "protected": [],
+  "share": [],
+  "resources": {"gpus": []},
+  "limits": {"parallel": 2, "agent_runs": 10, "checks": 4},
+  "checks": [
+    {"id": "config", "stage": 1, "run": "python harness/harness_lint.py", "inputs": ["harness.json", "claims.json", "runs/manifest.jsonl"]},
+    {"id": "lint", "stage": 1, "run": "<fill in: for example ruff check src tests>", "inputs": ["src", "tests"]},
+    {"id": "tests", "stage": 2, "run": "<fill in: for example python -m pytest -q>", "inputs": ["src", "tests"]},
+    {"id": "stats", "stage": 2, "run": "python harness/compare.py --claims", "inputs": ["claims.json", "runs/manifest.jsonl"]},
+    {"id": "lean", "stage": 2, "run": "python harness/lean_check.py", "inputs": ["formal", "claims.json"]},
+    {"id": "review", "stage": 3, "by": "reviewer", "inputs": ["src", "claims.json"], "ask": "Try to break this change: wrong behavior, missing failure cases, claims without evidence."}
+  ]
+}

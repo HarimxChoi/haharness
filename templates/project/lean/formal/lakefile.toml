@@ -1,0 +1,14 @@
+name = "formal"
+defaultTargets = ["Spec", "Proof"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warn.sorry = true
+warningAsError = true
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_lib]]
+name = "Proof"
