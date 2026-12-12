@@ -15,3 +15,9 @@ Production ML system. Shared operator priors come from the user's global instruc
 - Do not change numeric library pins without checking upstream issues.
 - Production data paths are read-only without explicit confirmation.
 - Regressions on the business metric need a written justification before merge.
+
+## Autonomous work
+- `harness.json` names lanes, limits, GPUs and checks; fill it in first. Use the `auto-loop` skill.
+- Queue experiments and agent tasks with `python harness/run_queue.py`; do not poll or wait in a conversation.
+- `python harness/verify.py` passes before anything is called done.
+- Agents do not edit `harness/`, `harness.json` or `runs/`.

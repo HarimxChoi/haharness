@@ -19,7 +19,7 @@ python install.py               # install for every agent found on this machine
 | Guard hooks (attribution, irreversible actions) | `~/.claude/settings.json` hooks | `~/.codex/hooks.json` |
 | Loop detector, unfinished-todo gate | settings hooks | loop detector in `hooks.json` |
 | Subagents | `Explore` on Sonnet, `verifier-runner` on Haiku, `research-verifier` | `verifier-runner`, `research-verifier` TOML agents |
-| Skills (`sota-research`, `commit-style`, `recover-mode`, `prevent-mode`, `gepa-reflection`, `live-swe-reflection`) | `~/.claude/skills/` | `~/.agents/skills/` |
+| Skills (`sota-research`, `auto-loop`, `commit-style`, `recover-mode`, `prevent-mode`, `gepa-reflection`, `live-swe-reflection`) | `~/.claude/skills/` | `~/.agents/skills/` |
 | Execution rules | permission deny list | `~/.codex/rules/haharness.rules` |
 | Commands, rules, status line | `/commit`, `/reflect`, `/skills`; path-scoped Markdown, Python, LaTeX rules; model, branch, context and cache status line | |
 | Token defaults | default effort, no background suggestion or recap calls, compaction window back to automatic | model-default effort with an escalation profile, compaction limit back to default |
@@ -57,6 +57,21 @@ python ~/.haharness/tools/new_project.py --profile research my-project
 ```
 
 Profiles: `research`, `ml`, `tool`, `readonly`. The research profile adds a target card, preregistration template, decision log, status-only claim list, run manifest, evaluator directory and `tools/eval_gate.py`, a logged entry point that refuses held-out scoring when evaluator hashes changed, the preregistration is not committed, or an arm used its test budget. The `sota-research` skill walks through the stages: target card, reproduced baseline, hardened evaluator, proxy search on search data, one-shot selection, locked test, verified paper with generated numbers and citations.
+
+## Autonomous research and production work
+
+The `research`, `ml` and `tool` profiles add `harness/`, a small engine of standard-library scripts, and `harness.json`, the part each project fills in: lanes, limits, GPUs and checks. Run the same command on an existing project to add them; nothing is overwritten.
+
+| Script | Job |
+| --- | --- |
+| `run_queue.py` | Runs experiments and agent tasks unattended: retries, time limits, resume after a crash, sweeps, whole or shared GPUs, packed runs, CPU cores |
+| `agents.py` | Gives each agent task its own copy of the project and merges only work that passes; per-lane agents, stronger agent after a failure, best of several attempts, planning tasks |
+| `verify.py` | Runs checks in stages, side by side within a stage; skips unchanged ones; prints a few lines; calls a reviewer only after the scripts pass and only for changed files |
+| `compare.py` | Recomputes "A beats B" claims from run records with several tests, corrected for the number of arms tried (needs NumPy and SciPy) |
+| `lean_check.py` | Checks claims proved in Lean 4 against a locked statement and lists hidden assumptions (`--lean` adds the package; needs Lean) |
+| `harness_lint.py` | Checks the config: no overlapping lanes, protected files stay protected, supported claims have evidence |
+
+An agent is needed only to decide and to write code; waiting, running and checking use no tokens. The `auto-loop` skill explains the loop and when to use which option.
 
 ## Token use on the cost–quality frontier
 
