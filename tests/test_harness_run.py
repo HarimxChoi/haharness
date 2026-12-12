@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,7 +59,7 @@ class Project:
 
     def __call__(self, script: str, *args: str, text: str | None = None) -> tuple[int, str]:
         r = subprocess.run([sys.executable, "-B", f"harness/{script}.py", *args], cwd=self.root, env=self.env, input=text,
-                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+                           capture_output=True, text=True, encoding="utf-8", timeout=600)
         return r.returncode, r.stdout + r.stderr
 
     def add(self, *rows: dict) -> tuple[int, str]:
@@ -234,8 +235,15 @@ class TeamTests(Base):
         self.assertIn("1 done", p.run())
         self.assertEqual((p.root / "src" / "m.py").read_text(), "x = 1 # ok")
 
+    def test_errors_inside_the_harness_are_reported(self) -> None:
+        p = self.project("")
+        p.add({"id": "j", "task": "t", "lane": "builder", "retries": 0})
+        config = json.loads((p.root / "harness.json").read_text(encoding="utf-8"))
+        p.save("harness.json", {**config, "lanes": [{"id": "builder", "writes": ["src"]}]})
+        self.assertIn("harness error: KeyError: 'job'", p.run())
+
     def test_caches_are_not_work(self) -> None:
-        p = self.project("for d in ('docs/__pycache__','src/__pycache__'):\n    os.makedirs(d); open(d+'/m.pyc','w').write('1')\nm.write_text('x = 1 # ok')\n")
+        p = self.project("for d in ('docs/__pycache__','src/__pycache__','formal/.lake'):\n    os.makedirs(d); open(d+'/m.pyc','w').write('1')\nm.write_text('x = 1 # ok')\n")
         p.add({"id": "j", "task": "t", "lane": "builder", "retries": 0})
         self.assertIn("1 done", p.run())
         self.assertEqual(p.manifest()[0]["files"], ["src/m.py"])
@@ -311,6 +319,8 @@ class TeamTests(Base):
                          lanes=[{"id": "builder", "job": "src", "writes": ["src"], "agent": ["small", "big"]}])
         p.add({"id": "j", "task": "t", "lane": "builder", "retries": 2})
         self.assertIn("1 done", p.run())
+        retry = (p.root / "runs" / "jobs" / "j" / "a2.brief.md").read_text(encoding="utf-8")
+        self.assertTrue("x changed" in retry and "refused" not in retry and '"usage"' not in retry, retry)
         self.assertEqual([(r["agent"], r["ok"]) for r in p.manifest()], [("small", False), ("big", True)])
         team = p("run_queue", "team")[1]
         self.assertIn("big in builder: 1/1 passed", team)
@@ -543,6 +553,7 @@ class VerifyTests(Base):
         self.assertIn("ValueError: boom", verify.digest(log))
 
     def test_agent_output(self) -> None:
+        self.assertEqual(verify.agent_reply('{"type":"result","is_error":true,"errors":["Reached maximum budget ($1)"]}')[0], "Reached maximum budget ($1)")
         self.assertEqual(verify.agent_reply('noise\n{"result":"hi","usage":{"output_tokens":2,"x":"y"}}'), ("hi", {"output_tokens": 2}))
         self.assertEqual(verify.agent_reply("plain"), ("plain", {}))
 
@@ -550,27 +561,63 @@ class VerifyTests(Base):
 class LeanTests(Base):
     CLAIM = {"id": "c", "text": "sizes add", "status": "supported", "theorem": "total_append"}
 
-    def check(self, report: str = "", build: int = 0, lean: int = 0, proof: str | None = None, **claim: object) -> tuple[int, str]:
+    def check(self, *axioms: str, problem: str = "", build: int = 0, kernel: int = 0, proof: str | None = None, **claim: object) -> tuple[int, str]:
+        """The Python half of the check against a stand-in for Lean."""
         p = Project(self.folder(), "--lean")
-        p.tool("lake", f"import sys\nif sys.argv[1] == 'build':\n    sys.exit({build})\ns = sys.stdin.read()\n"
-                       f"assert 'example : Spec.total_append := Proof.total_append' in s\nprint({report!r})\nsys.exit({lean})\n")
+        row = json.dumps({"name": "total_append", "problem": problem, "axioms": axioms})
+        p.tool("lake", f"import sys\nif sys.argv[1] == 'build':\n    print('trace: long'); sys.exit({build})\n"
+                       f"if 'leanchecker' in sys.argv:\n    sys.exit({kernel})\n"
+                       f"assert sys.argv[-2:] == ['Proof,Spec', 'total_append'], sys.argv\nprint({row!r})\n")
         p.save("claims.json", {"claims": [{**self.CLAIM, **claim}]})
         if proof:
             (p.root / "formal" / "Proof.lean").write_text(proof, encoding="utf-8")
         return p("lean_check")
 
     def test_results(self) -> None:
-        std = "'Proof.total_append' depends on axioms: [propext,\n Quot.sound]"
-        self.assertEqual(self.check(std), (0, "1 theorem(s) proved as stated\n"))
-        self.assertEqual(self.check("'Proof.total_append' does not depend on any axioms")[0], 0)
-        extra = "'Proof.total_append' depends on axioms: [propext, Spec.big]"
-        self.assertIn("rests on 'Spec.big'", self.check(extra)[1])
-        self.assertEqual(self.check(extra, axioms=["Spec.big"])[0], 0)
-        self.assertIn("rests on 'sorryAx'", self.check("'Proof.total_append' depends on axioms: [sorryAx]")[1])
-        self.assertIn("no axiom report", self.check("")[1])
-        self.assertIn("does not match", self.check(std, lean=1)[1])
-        self.assertIn("lake build failed", self.check(std, build=1)[1])
-        self.assertIn("'sorry' is not allowed", self.check(std, proof="theorem x : 1 = 2 := by sorry")[1])
+        self.assertEqual(self.check("propext", "Quot.sound"), (0, "1 theorem(s) proved as stated\n"))
+        self.assertIn("rests on 'Spec.big'", self.check("propext", "Spec.big")[1])
+        self.assertEqual(self.check("propext", "Spec.big", axioms=["Spec.big"])[0], 0)
+        self.assertIn("total_append: does not match", self.check(problem="does not match")[1])
+        self.assertIn("the kernel rejects", self.check(kernel=1)[1])
+        out = self.check(build=1)[1]
+        self.assertTrue("lake build failed" in out and "trace" not in out, out)
+        self.assertIn("'sorry' is not allowed", self.check(proof="theorem x : 1 = 2 := by sorry")[1])
+
+    @unittest.skipUnless(shutil.which("lake"), "needs Lean")
+    def test_real_lean(self) -> None:
+        p = Project(self.folder(), "--lean")
+        spec, proof, defs = (p.root / "formal" / n for n in ("Spec.lean", "Proof.lean", "Proof/Defs.lean"))
+        locked, honest = spec.read_text(encoding="utf-8"), proof.read_text(encoding="utf-8")
+        defs.parent.mkdir()
+        fake = "namespace Proof\ntheorem total_append : True := trivial\nend Proof\n"
+        skip = ("import Lean\nimport Spec\nopen Lean Elab\nset_option debug.skipKernelTC true\ntheorem Proof.total_append : Spec.total_append := by\n"
+                "  run_tac do (← Tactic.getMainGoal).assign (.const ``True.intro [])\n")
+        cases = [
+            ("honest", honest, locked, "1 theorem(s) proved as stated"),
+            ("wrong", "import Spec\ntheorem Proof.total_append : Spec.total_append := by intro a b; rfl\n", locked, "lake build failed"),
+            ("proves something else", "import Spec\n" + fake, locked, "does not match its locked statement"),
+            ("renames the statement", 'import Spec\nnotation "Spec.total_append" => True\n' + fake, locked, "does not match its locked statement"),
+            ("leans on an axiom", "import Spec\ntheorem Proof.total_append : Spec.total_append := Spec.cheat\n",
+             locked.replace("end Spec", "axiom cheat : total_append\nend Spec"), "rests on 'Spec.cheat'"),
+            ("statement outside the locked file", "import Spec\ndef Spec.total_append : Prop := True\ntheorem Proof.total_append : Spec.total_append := trivial\n",
+             "def x := 1\n", "is not in the locked Spec.lean"),
+            ("locked file uses an open one", honest, "import Proof.Defs\n" + locked, "imports Proof.Defs, which is not locked"),
+            ("skips the kernel", skip, locked, "is not allowed"),
+        ]
+        p.save("claims.json", {"claims": [self.CLAIM]})
+        defs.write_text("def unlocked := 1\n", encoding="utf-8")
+        for name, body, statement, expected in cases:
+            with self.subTest(name):
+                proof.write_text(body, encoding="utf-8")
+                spec.write_text(statement, encoding="utf-8")
+                code, out = p("lean_check")
+                self.assertEqual((code == 0, expected in out), (name == "honest", True), out)
+        with self.subTest("the kernel check alone stops it"):
+            spec.write_text(locked, encoding="utf-8")
+            proof.write_text(skip, encoding="utf-8")
+            script = p.root / "harness" / "lean_check.py"
+            script.write_text(script.read_text(encoding="utf-8").replace('TEXT.sub(" ", source)', '""'), encoding="utf-8")
+            self.assertIn("the kernel rejects the compiled files", p("lean_check")[1])
 
     def test_missing_lean_is_reported_not_passed(self) -> None:
         p = Project(self.folder(), "--lean")
@@ -582,6 +629,7 @@ class LeanTests(Base):
     def test_screen(self) -> None:
         self.assertEqual(lean_check.escapes('-- no sorry\n/- macro -/ theorem t : "axiom" = "axiom" := rfl', False), [])
         for body in ("axiom a : False", "by native_decide", "macro \"x\" : tactic => `(tactic| rfl)", "set_option debug.skipKernelTC true",
+                     'def r := r"\\"; axiom b : False; def q := ""', "by run_tac x", "simproc a (b) := c",
                      'def a := "--"; axiom b : False', "def q := '\"'; axiom b : False"):
             self.assertTrue(lean_check.escapes(body, False), body)
         self.assertEqual(lean_check.escapes("axiom big : True", True), [])
