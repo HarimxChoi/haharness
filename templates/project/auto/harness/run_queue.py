@@ -143,7 +143,7 @@ def kill_tree(proc: subprocess.Popen) -> None:
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):  # macOS says "not permitted" when only ended processes are left
             return
         deadline = time.time() + 20
         while proc.poll() is None and time.time() < deadline:

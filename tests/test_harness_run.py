@@ -122,6 +122,15 @@ class QueueTests(Base):
         time.sleep(0.5)
         self.assertEqual(Path(beat).read_text(), last)
 
+    @unittest.skipIf(os.name == "nt", "process groups")
+    def test_cleanup_after_the_processes_ended(self) -> None:
+        import run_queue
+        done = subprocess.Popen([sys.executable, "-c", "0"])
+        done.wait()
+        for error in (ProcessLookupError, PermissionError):
+            with self.subTest(error.__name__), mock.patch("os.killpg", side_effect=error):
+                run_queue.kill_tree(done)
+
     def test_resume_after_the_job_process_dies(self) -> None:
         p, tmp = Project(self.folder()), self.folder()
         mark = (tmp / "mark").as_posix()
