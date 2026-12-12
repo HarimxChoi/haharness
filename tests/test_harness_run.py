@@ -547,6 +547,10 @@ class VerifyTests(Base):
         verify.save(path, 2)
         self.assertEqual(path.read_text(encoding="utf-8"), "2")
 
+    def test_digest_keeps_the_order(self) -> None:
+        log = 'Traceback (most recent call last):\n  File "<string>", line 1, in <module>\nValueError: boom\n'
+        self.assertEqual(verify.digest(log, 4)[-1], "ValueError: boom")
+
     def test_digest_is_short(self) -> None:
         log = "\n".join(f"progress {i}" for i in range(5000)) + "\nTraceback (most recent call last):\n  File \"a.py\", line 3\nValueError: boom\n"
         self.assertLessEqual(len(verify.digest(log)), 12)

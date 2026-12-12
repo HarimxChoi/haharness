@@ -46,7 +46,8 @@ def digest(text: str, limit: int = 12) -> list[str]:
     """The few lines of a long log that say what went wrong."""
     lines = list(dict.fromkeys(line.strip()[:200] for line in text.splitlines() if line.strip()))
     hits = [line for line in lines if SIGNAL.search(line)]
-    return hits[:limit - 2] + [line for line in lines[-2:] if line not in hits[:limit - 2]] if hits else lines[-limit:]
+    keep = {*hits[:limit - 2], *lines[-2:]} if hits else set(lines[-limit:])
+    return [line for line in lines if line in keep]
 
 
 def log_digest(path: Path, limit: int = 12, agent: bool = False) -> list[str]:
