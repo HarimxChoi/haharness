@@ -59,7 +59,7 @@ Every agent task runs in its own copy of the project, taken from the files as th
 {"id": "plan-1", "task": "Reach validation loss below 0.3. Plan the next batch.", "plans": true, "hours": 0.3, "after": ["lr"], "show": "python harness/run_queue.py results loss"}
 ```
 
-`needs` waits for success, `after` waits for the end either way, and `show` puts a command's output in the brief. Splitting sequential work costs tokens and usually quality, and `best_of` costs its full multiple, so use both only where the table fits. `python harness/run_queue.py team` shows passes, time and tokens per agent and lane; use it to pick the cheapest agent that does the job.
+`needs` waits for success, `after` waits for the end either way, and `show` puts a command's output in the brief. Starting an agent costs over 100,000 input tokens even for one function, mostly cached, so prefer few, larger tasks. Splitting sequential work costs tokens and usually quality, and `best_of` costs its full multiple, so use both only where the table fits. `python harness/run_queue.py team` shows passes, time and tokens per agent and lane; use it to pick the cheapest agent that does the job.
 
 Fill in `harness.json`: `agents` (name to command, `default` is used when a lane names none), `reviewers`, `share` (folders git ignores that copies need, such as data or an environment; agents can write to them), and `limits`: `parallel` jobs, `agents` at once, `agent_runs` in total, `plan_jobs` per plan. Commands read the prompt on stdin:
 
@@ -84,7 +84,7 @@ Plan seeds first: fewer than 6 pairs cannot reach p < 0.05 in the sign-flip test
 
 ## Lean 4
 
-Use it for small exact statements: size and budget arithmetic, scheduler rules, a bound in a paper. Use tests and statistics for training results, floating point and speed. The statement goes in `formal/Spec.lean`, which lanes cannot edit; the proof of `Spec.x` is `Proof.x`. The kernel compares the two, warnings and unfinished proofs fail the build, and every assumption beyond Lean's standard ones must be listed in the claim's `axioms`.
+Needs `lake` on PATH, in the version named in `formal/lean-toolchain`. Use it for small exact statements: size and budget arithmetic, scheduler rules, a bound in a paper. Use tests and statistics for training results, floating point and speed. The statement goes in `formal/Spec.lean`, which lanes cannot edit; the proof of `Spec.x` is `Proof.x`. Write it as `theorem Proof.x : Spec.x`. The check compares the compiled files by name, so nothing in the proof file can change what the statement means; Lean's kernel then checks every step again. Warnings and unfinished proofs fail, and every assumption beyond Lean's standard ones must be listed in the claim's `axioms`. Keep all definitions a statement needs in `Spec.lean`.
 
 A passing proof does not show that the statement means what the claim says. Add this check so a person decides that once per change: `{"id": "statements", "stage": 3, "by": "user", "inputs": ["formal/Spec.lean", "claims.json"], "ask": "Does each statement say the same as its claim?"}`.
 

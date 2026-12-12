@@ -46,7 +46,14 @@ def digest(text: str, limit: int = 12) -> list[str]:
     """The few lines of a long log that say what went wrong."""
     lines = list(dict.fromkeys(line.strip()[:200] for line in text.splitlines() if line.strip()))
     hits = [line for line in lines if SIGNAL.search(line)]
-    return hits[:limit - 2] + [line for line in lines[-2:] if line not in hits[:limit - 2]] if hits else lines[-limit:]
+    keep = {*hits[:limit - 2], *lines[-2:]} if hits else set(lines[-limit:])
+    return [line for line in lines if line in keep]
+
+
+def log_digest(path: Path, limit: int = 12, agent: bool = False) -> list[str]:
+    """Digest of one attempt's log, without its final reason and without an agent's JSON events."""
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else []
+    return digest("\n".join(x for x in lines if not x.startswith("refused: ") and not (agent and x.startswith('{"'))), limit)
 
 
 def hold(path: Path) -> IO | None:
@@ -89,8 +96,8 @@ def agent_reply(text: str) -> tuple[str, dict]:
         if not isinstance(data, dict):
             continue
         item = data.get("item")
-        if isinstance(data.get("result"), str):
-            message = data["result"]
+        if isinstance(data.get("result"), str) or data.get("errors"):
+            message = data.get("result") or "; ".join(map(str, data.get("errors") or []))
         elif isinstance(item, dict) and item.get("type") == "agent_message":
             message = str(item.get("text", ""))
         if isinstance(data.get("usage"), dict):

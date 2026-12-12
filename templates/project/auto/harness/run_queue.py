@@ -13,7 +13,7 @@ from typing import IO
 import agents
 import devices
 import sweep
-from common import JOBS, ROOT, RUNS, agent_reply, command, digest, held, hold, load, read, save
+from common import JOBS, ROOT, RUNS, agent_reply, command, held, hold, load, log_digest, read, save
 
 STOP = RUNS / "STOP"
 
@@ -143,7 +143,7 @@ def kill_tree(proc: subprocess.Popen) -> None:
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):  # macOS says "not permitted" when only ended processes are left
             return
         deadline = time.time() + 20
         while proc.poll() is None and time.time() < deadline:
@@ -202,7 +202,7 @@ def run_agent(job: dict, tries: list[dict], row: dict, log: IO, lock: IO, env: d
         if stray:
             return f"changed files outside its lane: {', '.join(stray[:8])}"
         if row["exit"] != 0:
-            return "time limit" if row["exit"] == "time limit" else f"exit {row['exit']}"
+            return "time limit" if row["exit"] == "time limit" else f"exit {row['exit']}; it said: {' '.join(reply.split())[-200:]}"
         if job.get("plans"):
             rows, why = agents.planned(reply)
             limit = config.get("limits", {}).get("plan_jobs", 50)
@@ -265,8 +265,8 @@ def attempt(job_id: str, place: dict) -> int:
         try:
             why = run_command(job, row, log, lock, env) if job.get("run") else pick_best(job, row, log, lock, env) if job.get("pick") \
                 else run_agent(job, tries, row, log, lock, env)
-        except (OSError, RuntimeError) as e:
-            why = f"harness error: {e}"
+        except Exception as e:  # whatever went wrong, the next attempt and the user need to see it
+            why = f"harness error: {type(e).__name__}: {e}"
         if why:
             log.write(f"\nrefused: {why}\n".encode())
     if why and place["gpus"]:
@@ -370,9 +370,7 @@ def status(rows: int = 12) -> str:
             for name in names if state in ("failed", "running") else names[:1]:
                 job, text = jobs[name], ""
                 if state == "failed":
-                    log = JOBS / name / f"a{len(tries[name])}.log"
-                    last = [line for line in digest(log.read_text(encoding="utf-8", errors="replace"), 4)
-                            if not line.startswith("refused:")] if log.exists() else []
+                    last = log_digest(JOBS / name / f"a{len(tries[name])}.log", 4, agent=bool(job.get("task")))
                     text = f"{tries[name][-1].get('why', 'lost')} after {len(tries[name])} tries{': ' + last[-1][:140] if last else ''}"
                 elif state == "running":
                     spot = placed[name]

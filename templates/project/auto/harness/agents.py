@@ -9,9 +9,9 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from common import JOBS, ROOT, RUNS, digest, hold
+from common import JOBS, ROOT, RUNS, hold, log_digest
 
-CACHES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".ipynb_checkpoints", "node_modules"}  # by-products, never work
+CACHES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".lake", ".ipynb_checkpoints", "node_modules"}  # by-products, never work
 GATE = "python harness/verify.py --no-review"
 TREES = Path(tempfile.gettempdir()) / "harness-copies" / hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
 NOBODY = {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in (("NAME", "harness"), ("EMAIL", "harness@localhost"))}
@@ -166,8 +166,7 @@ def brief(job: dict, lane: dict | None, config: dict, tries: list[dict], kept: b
     if shown:
         text += f"\nOutput of `{job['show']}`:\n{shown[-3000:]}\n"
     if tries:
-        log = JOBS / job["id"] / f"a{tries[-1]['attempt']}.log"
-        tail = digest(log.read_text(encoding="utf-8", errors="replace")) if log.exists() else []
+        tail = log_digest(JOBS / job["id"] / f"a{tries[-1]['attempt']}.log", agent=True)
         text += f"\nThe last attempt failed: {tries[-1].get('why', '')}\n" + "\n".join(tail) \
             + ("\nIts changes are still in your copy.\n" if kept else "\nYou start again from the current project.\n")
     return text
