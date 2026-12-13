@@ -4,14 +4,13 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
 from pathlib import Path
 
-from common import ROOT, agent_reply, command, digest, load, patient, save
+from common import ROOT, agent_reply, digest, execute, load, patient, rows, save
 
 LOGS = ROOT / "runs" / "checks"
 REVIEWS = ROOT / "runs" / "reviews"
@@ -35,9 +34,7 @@ def fingerprint(check: dict, files: dict[str, str]) -> str:
 
 
 def last_review(name: str, verdict: str | None = None) -> dict:
-    path = REVIEWS / f"{name}.jsonl"
-    rows = [json.loads(r) for r in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
-    return next((r for r in reversed(rows) if verdict in (None, r["verdict"])), {})
+    return next((r for r in reversed(rows(REVIEWS / f"{name}.jsonl")) if verdict in (None, r["verdict"])), {})
 
 
 def record_review(name: str, key: str, files: dict[str, str], verdict: str, by: str, note: str, use: dict | None = None) -> None:
@@ -62,13 +59,13 @@ def review(check: dict, reviewer: str) -> tuple[str, list[str]]:
     key, name = fingerprint(check, files), check["id"]
     last = last_review(name)
     if last.get("key") != key and reviewer:
-        LOGS.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(command(reviewer), shell=True, cwd=ROOT, input=packet(check, files), capture_output=True,
-                           text=True, encoding="utf-8", errors="replace")
-        (LOGS / f"{name}.log").write_text(r.stdout + r.stderr, encoding="utf-8")
-        reply, use = agent_reply(r.stdout)
+        log, ask = LOGS / f"{name}.log", LOGS / f"{name}.brief.md"
+        ask.write_text(packet(check, files), encoding="utf-8")
+        with log.open("wb") as f:
+            code = execute(reviewer, f, check.get("minutes", 30) / 60, stdin=ask)
+        reply, use, _ = agent_reply(log.read_text(encoding="utf-8", errors="replace"))
         verdicts = re.findall(r"^\W*VERDICT:\s*(pass|fail)\W*$", reply, re.M | re.I)
-        if len(set(v.lower() for v in verdicts)) == 1 and r.returncode == 0:
+        if len(set(v.lower() for v in verdicts)) == 1 and code == 0:
             note = "\n".join(line for line in reply.splitlines() if line.strip() and "VERDICT:" not in line)[:1500]
             record_review(name, key, files, verdicts[0].lower(), check["by"], note, use)
             last = last_review(name)
@@ -83,12 +80,8 @@ def run_command(check: dict, key: str, cache: dict[str, str], fresh: bool) -> tu
     if check.get("inputs") and cache.get(name) == key and not fresh:
         return "same", []
     log, t0 = LOGS / f"{name}.log", time.time()
-    try:
-        with log.open("wb") as f:
-            code = subprocess.run(command(check["run"]), shell=True, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=f,
-                                  stderr=subprocess.STDOUT, timeout=60 * check.get("minutes", 30)).returncode
-    except subprocess.TimeoutExpired:
-        code = "time limit"
+    with log.open("wb") as f:
+        code = execute(check["run"], f, check.get("minutes", 30) / 60)
     if code == 0:
         return "pass", []
     return "fail", [f"{name} FAILED (exit {code}, {time.time() - t0:.0f}s), full log {log.relative_to(ROOT).as_posix()}",
@@ -99,7 +92,7 @@ def run_checks(config: dict, reviews: bool, fresh: bool, use_reviewer: bool) -> 
     LOGS.mkdir(parents=True, exist_ok=True)
     cache_file = LOGS / "cache.json"
     cache = json.loads(patient(lambda: cache_file.read_text(encoding="utf-8"))) if cache_file.exists() else {}
-    ok, same, left = 0, 0, [c for c in config["checks"] if reviews or not c.get("ask")]
+    ok, same, left = 0, 0, sorted((c for c in config["checks"] if reviews or not c.get("ask")), key=lambda c: c.get("stage", 0))
     reviewers = config.get("reviewers", {}) if use_reviewer else {}
     waiting: list[str] = []
     for _, group in groupby(list(left), key=lambda c: c.get("stage", 0)):

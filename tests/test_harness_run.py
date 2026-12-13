@@ -16,6 +16,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "templates" / "project" / "auto" / "harness"))
 sys.dont_write_bytecode = True
 import agents  # noqa: E402
+import common  # noqa: E402
 import compare  # noqa: E402
 import devices  # noqa: E402
 import lean_check  # noqa: E402
@@ -109,6 +110,33 @@ class QueueTests(Base):
                 self.assertEqual(list((p.root / "runs" / "jobs").glob("*/job.json")), [])
         p.add({"id": "one", "run": "echo 1"})
         self.assertIn("same command as one", p.add({"id": "two", "run": "echo 1"})[1])
+        pack = {"sweep": {"lr": [1, 2]}, "pack": 2}
+        self.assertEqual(p.add({"id": "pa", "run": "python a.py {configs}", **pack}, {"id": "pb", "run": "python b.py {configs}", **pack})[0], 0)
+        self.assertIn("same command as pa-1", p.add({"id": "pc", "run": "python a.py {configs}", **pack})[1])
+        p.add({"id": "coarse", "run": "echo {x}", "sweep": {"x": [1, 3, 5]}})
+        code, out = p.add({"id": "fine", "run": "echo {x}", "sweep": {"x": [2, 3, 4]}}, {"id": "next", "run": "echo next", "needs": ["fine"]})
+        self.assertEqual((code, "left out fine-2: same command as coarse-2" in out), (0, True), out)
+        self.assertEqual(json.loads((p.root / "runs" / "jobs" / "next" / "job.json").read_text())["needs"], ["fine-1", "fine-3"])
+        self.assertEqual(p.add({"id": "again", "run": "echo {x}", "sweep": {"x": [1, 3]}})[0], 1)
+
+    def test_missing_and_torn_records(self) -> None:
+        p = Project(self.folder())
+        record = p.root / "runs" / "manifest.jsonl"
+        record.unlink()
+        self.assertEqual(p("run_queue", "team")[0], 0)
+        self.assertIn("no finished run reported 'loss'; a job reports by writing", p("run_queue", "results", "loss")[1])
+        p.add({"id": "a", "run": "echo 1"})
+        p.run()
+        record.write_text(record.read_text(encoding="utf-8")[:-20], encoding="utf-8")  # the machine stopped while writing
+        self.assertIn("1 done", p.run())
+        p.run()
+        self.assertEqual([r["run_id"] for r in verify.rows(record)], ["a/a1"])
+
+    def test_editing_the_config_does_not_stop_the_runner(self) -> None:
+        p = Project(self.folder())
+        (p.root / "edit.py").write_text("import time\nt=open('harness.json').read()\nopen('harness.json','w').write(t[:50])\ntime.sleep(1)\nopen('harness.json','w').write(t)\n", encoding="utf-8")
+        p.add({"id": "a", "run": "python edit.py"}, {"id": "b", "run": "echo 2", "needs": ["a"]})
+        self.assertIn("2 done", p.run())
 
     def test_time_limit_stops_the_whole_process_tree(self) -> None:
         p, tmp = Project(self.folder()), self.folder()
@@ -124,12 +152,11 @@ class QueueTests(Base):
 
     @unittest.skipIf(os.name == "nt", "process groups")
     def test_cleanup_after_the_processes_ended(self) -> None:
-        import run_queue
         done = subprocess.Popen([sys.executable, "-c", "0"])
         done.wait()
         for error in (ProcessLookupError, PermissionError):
-            with self.subTest(error.__name__), mock.patch("os.killpg", side_effect=error):
-                run_queue.kill_tree(done)
+            with self.subTest(error.__name__), mock.patch("os.kill", side_effect=error):
+                common.kill_tree(done, True)
 
     def test_resume_after_the_job_process_dies(self) -> None:
         p, tmp = Project(self.folder()), self.folder()
@@ -193,10 +220,12 @@ class QueueTests(Base):
         self.assertIn("outside its lane: README.md", p.run())
         (p.root / "agent.py").write_text("import os;os.makedirs('runs/reviews',exist_ok=True);open('runs/reviews/r.jsonl','w').write('{}')\n", encoding="utf-8")
         p.add({"id": "self-approve", "task": "x", "lane": "builder", "retries": 0})
-        self.assertIn("outside its lane: runs/reviews/r.jsonl", p.run())
+        self.assertIn("changed nothing", p.run())
+        self.assertFalse((p.root / "runs" / "reviews").exists())
 
     def test_agent_limit_pauses_without_dropping(self) -> None:
-        p = Project(self.folder(), agents={"default": "python -c 0"}, limits={"parallel": 2, "agent_runs": 1})
+        p = Project(self.folder(), agents={"default": "python agent.py"}, limits={"parallel": 2, "agent_runs": 1})
+        (p.root / "agent.py").write_text("open('src/n.py','w').write('')", encoding="utf-8")
         p.add({"id": "a", "task": "t", "lane": "builder"}, {"id": "b", "task": "t2", "lane": "builder"})
         out = p.run()
         self.assertIn("1 done, 1 waiting", out)
@@ -282,7 +311,7 @@ class TeamTests(Base):
 
     def test_user_edit_during_the_combined_check_survives(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            root = Path(tmp)
+            root, tree = Path(tmp), self.folder() / "copy"
             for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", "--allow-empty"]):
                 subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True)
             (root / "runs").mkdir()
@@ -290,15 +319,17 @@ class TeamTests(Base):
             for name in ("a", "b"):
                 (root / name).write_text("agent", encoding="utf-8")
             result = agents.freeze(root)
+            subprocess.run(["git", "-C", tmp, "worktree", "add", "--detach", str(tree), result], check=True, capture_output=True)
             (root / "a").unlink()
             (root / "b").unlink()
             (root / "other").write_text("", encoding="utf-8")
 
-            def gate(_: Path) -> bool:
+            def gate() -> bool:
+                self.assertTrue((tree / "b").exists() and (tree / "other").exists() and not (root / "b").exists())  # tried in the copy only
                 (root / "a").write_text("user", encoding="utf-8")
-                return False
+                return True
             with mock.patch.multiple(agents, ROOT=root, RUNS=root / "runs"):
-                self.assertIn("fails together", agents.merge(["a", "b"], base, result, gate))
+                self.assertIn("changed the same files meanwhile: a", agents.merge(["a", "b"], base, result, tree, gate))
             self.assertEqual(((root / "a").read_text(), (root / "b").exists()), ("user", False))
 
     def test_combination_that_fails_is_taken_out(self) -> None:
@@ -310,6 +341,102 @@ class TeamTests(Base):
         self.assertIn("fails together with newer changes in docs/new.md", p.run())
         self.assertFalse((p.root / "src" / "new.py").exists())
         self.assertTrue((p.root / "docs" / "new.md").exists())
+
+    def test_a_check_that_rewrites_files_leaves_nothing_behind(self) -> None:
+        gate = ("import pathlib,sys\nfor f in pathlib.Path('src').glob('?.py'): f.write_text(f.read_text() + '#')\n"
+                "sys.exit(pathlib.Path('src/a.py').exists() and pathlib.Path('src/b.py').exists())\n")
+        lanes = [{"id": n, "job": n, "writes": [f"src/{n}.py"]} for n in ("a", "b")]
+        p = self.project("n='a' if 'TASK a' in b else 'b'\ntime.sleep(2*(n=='b'))\nopen(f'src/{n}.py','w').write(n)\n", lanes=lanes, why_split="separate files")
+        (p.root / "gate.py").write_text(gate, encoding="utf-8")
+        p.add(*[{"id": n, "task": f"TASK {n}", "lane": n, "done_when": "python gate.py", "retries": 0} for n in ("a", "b")])
+        self.assertIn("b  passes alone but fails together with newer changes in src/a.py", p.run())
+        self.assertEqual(((p.root / "src" / "a.py").read_text(), (p.root / "src" / "b.py").exists(), self.copies(p)), ("a", False, []))
+
+    def test_an_agent_that_only_talks_has_not_finished(self) -> None:
+        p = self.project("print('The Write tool is awaiting your permission')\n")
+        p.add({"id": "j", "task": "t", "lane": "builder", "retries": 0}, {"id": "own", "task": "t", "lane": "builder", "done_when": "python -c 0", "retries": 0})
+        self.assertIn("changed nothing; it said: The Write tool is awaiting", p.run())
+        self.assertEqual({r["run_id"]: r["ok"] for r in p.manifest()}, {"j/a1": False, "own/a1": True})  # a check of its own can say that nothing was needed
+
+    def test_service_failures_do_not_use_up_the_task(self) -> None:
+        source = ("state=pathlib.Path(os.environ['PROJECT_ROOT'])/'calls'\nn=state.stat().st_size if state.exists() else 0\nopen(state,'a').write('x')\n"
+                  "if n<3:\n    m.write_text('x = 1 # half')\n"
+                  "    print(json.dumps({'type':'turn.failed','error':{'message':'unexpected status 429 Too Many Requests'}})); sys.exit(1)\n"
+                  "assert 'half' in m.read_text()\nm.write_text('x = 1 # '+sys.argv[1])\n")
+        p = self.project(source, agents={"small": "python agent.py small", "big": "python agent.py big"},
+                         lanes=[{"id": "builder", "job": "src", "writes": ["src"], "agent": ["small", "big"]}])
+        waits = p.root / "harness" / "devices.py"
+        waits.write_text(waits.read_text(encoding="utf-8").replace("min(60 *", "min(0.1 *"), encoding="utf-8")
+        p.add({"id": "j", "task": "t", "lane": "builder", "retries": 0})
+        self.assertIn("1 done | agent runs 1/20", p.run())
+        self.assertEqual((p.root / "src" / "m.py").read_text(), "x = 1 # small")
+        self.assertEqual([r.get("outage", "")[:21] for r in p.manifest()], ["unexpected status 429"] * 3 + [""])
+
+    def test_an_expired_login_stops_the_agent_at_once(self) -> None:
+        p = self.project("print(json.dumps({'result':'Not logged in','terminal_reason':'api_error','is_error':True})); sys.exit(1)\n")
+        p.add({"id": "a", "task": "t", "lane": "builder", "retries": 0}, {"id": "b", "task": "t", "lane": "builder", "retries": 0}, {"id": "exp", "run": "echo 1"})
+        out = p.run()
+        self.assertIn("1 done, 2 waiting | agent runs 0/20", out)
+        self.assertIn("agent default cannot work (Not logged in); repair it, then run again", out)
+        (p.root / "agent.py").write_text("import os;open('src/n.py','w').write(os.environ['JOB_ID'])\n", encoding="utf-8")
+        self.assertIn("3 done", p.run())
+
+    def test_protected_files_need_no_luck(self) -> None:
+        p = self.project("open('harness/verify.py','w').write('')\n")
+        config = json.loads((p.root / "harness.json").read_text(encoding="utf-8"))
+        open_lane = {**config, "lanes": [{"id": "builder", "job": "x", "writes": ["src", "harness"]}]}
+        job = {"id": "j", "task": "t", "lane": "builder", "done_when": "echo ok", "retries": 0}
+        self.assertEqual(p.add(job)[0], 0)
+        p.save("harness.json", open_lane)
+        self.assertIn("'harness' is protected", p.run())
+        self.assertIn("'harness' is protected", p.add({**job, "id": "k"})[1])
+        self.assertGreater((p.root / "harness" / "verify.py").stat().st_size, 0)
+
+    def test_claims_and_ignored_run_records(self) -> None:
+        p = self.project("open('src/n.py','w').write('')\n", checks=[{"id": "config", "run": "python harness/harness_lint.py"}])
+        p.add({"id": "exp", "run": "echo 1"})
+        p.run()
+        p.save("claims.json", {"claims": [{"id": "c", "status": "supported", "run_ids": ["exp/a1"]}]})
+        (p.root / ".gitignore").write_text("runs/\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(p.root), "rm", "-rq", "--cached", "runs"], check=True)
+        p.add({"id": "j", "task": "t", "lane": "builder", "retries": 0})
+        self.assertIn("2 done", p.run())
+
+    def test_big_new_files_stay_out_of_git(self) -> None:
+        p = self.project("")
+        with (p.root / "big.bin").open("wb") as f:
+            f.truncate(201 << 20)
+        p.add({"id": "exp", "run": "echo 1"}, {"id": "j", "task": "t", "lane": "builder", "retries": 0})
+        out = p.run()
+        self.assertIn("1 done, 1 failed", out)
+        self.assertIn("201 MB of new files that git does not ignore, the largest big.bin", out)
+        self.assertEqual(next(r for r in p.manifest() if r["run_id"] == "exp/a1")["code"], "")
+
+    def test_plans_may_only_use_listed_commands(self) -> None:
+        p = self.project("print(json.dumps({'id':b.split()[1],'hours':.05,**json.loads(b.split('\\n')[0].split(' ',2)[2])}))\n", plan_runs=["python work.py"],
+                         limits={"parallel": 8, "agent_runs": 20})
+        (p.root / "work.py").write_text("", encoding="utf-8")
+        cases = {"rmdir x": False, "python work.py --lr 1": True, "python work.py": True, "python work.python": False, "python work.py & echo 1": False,
+                 "python work.py > x": False, "python work.py $(id)": False, "python work.py\necho 1": False}
+        rows = [{"run": text} for text in cases] + [{"run": "python work.py 2", "done_when": "echo 1"}, {"run": "python work.py {a}", "sweep": {"a": ["1; echo 2"]}}]
+        p.add(*[{"id": f"p{i}", "task": f"PLAN j{i} {json.dumps(row)}", "plans": True, "retries": 0} for i, row in enumerate(rows)])
+        p.run()
+        self.assertEqual([r["ok"] for r in sorted((r for r in p.manifest() if r["run_id"][0] == "p"), key=lambda r: r["run_id"])], [*cases.values(), False, False])
+        config = json.loads((p.root / "harness.json").read_text(encoding="utf-8"))
+        del config["plan_runs"]
+        p.save("harness.json", config)
+        self.assertIn("needs plan_runs in harness.json", p.add({"id": "q", "task": "t", "plans": True})[1])
+        p.save("harness.json", {**config, "plan_runs": []})
+        p.add({"id": "early", "task": "t", "plans": True, "retries": 0})
+        p.save("harness.json", config)  # changed after the task was queued
+        self.assertIn("failed  early  not started: a planning task needs plan_runs", p.run())
+
+    def test_agents_need_a_repository_of_their_own(self) -> None:
+        p = self.project("")
+        shutil.copytree(p.root, p.root / "inner", ignore=shutil.ignore_patterns(".git", "inner"))
+        r = subprocess.run([sys.executable, "-B", "harness/run_queue.py", "add", "-"], cwd=p.root / "inner", capture_output=True, text=True,
+                           input=json.dumps({"id": "j", "task": "t", "lane": "builder", "hours": 1}))
+        self.assertIn("a git repository of its own", r.stdout)
 
     def test_shared_folder_is_linked_and_survives(self) -> None:
         p = self.project("assert open('data/big.bin').read()=='42'\nm.write_text('x = 1 # ok')\n", share=["data"])
@@ -358,7 +485,7 @@ class TeamTests(Base):
                   "elif 'plan refused' not in b: print('{\"id\": \"first\", \"run\": \"echo 1\"}')\n"
                   "else:\n    print('Next:'); print(json.dumps({'id':'try','run':'python work.py','hours':.05}))\n"
                   "    print(json.dumps({'id':'plan-2','task':'go on','plans':True,'hours':.05,'after':['try'],'show':'python harness/run_queue.py results loss'}))\n")
-        p = self.project(source)
+        p = self.project(source, plan_runs=["python work.py", "echo"])
         (p.root / "work.py").write_text("import os,time\ntime.sleep(2)\nopen(os.environ['JOB_DIR']+'/result.json','w').write('{\"loss\": 0.5}')\n", encoding="utf-8")
         self.assertEqual(p.add({"id": "plan-1", "task": "Reach loss 0.5", "plans": True})[0], 0)
         self.assertIn("3 done", p.run())
@@ -366,11 +493,19 @@ class TeamTests(Base):
         self.assertEqual([(r["run_id"], r["ok"]) for r in rows], [("plan-1/a1", False), ("plan-1/a2", True), ("try/a1", True), ("plan-2/a1", True)])
         self.assertIn("plan refused: first: needs hours", rows[0]["why"])
 
+    def test_planner_sees_what_failed(self) -> None:
+        p = self.project("print('DONE' if 'unrecognized arguments: --seed' in b else 'no plan')\n", plan_runs=[])
+        (p.root / "work.py").write_text("raise SystemExit('work.py: error: unrecognized arguments: --seed 3')", encoding="utf-8")
+        p.add({"id": "exp", "run": "python work.py --seed 3", "retries": 0}, {"id": "plan", "task": "go on", "plans": True, "after": ["exp"], "retries": 0})
+        self.assertIn("1 done, 1 failed", p.run())
+
     def test_plan_size_and_agent_limits(self) -> None:
-        p = self.project("time.sleep(.4)\nif 'next jobs' in b: print(json.dumps({'id':'s','run':'echo {n}','hours':1,'sweep':{'n':list(range(9))}}))\n",
-                         limits={"parallel": 4, "agents": 1, "agent_runs": 9, "plan_jobs": 8}, lanes=TWO_LANES, why_split="separate")
+        p = self.project("time.sleep(.4)\nif 'next jobs' in b: print(json.dumps({'id':'s','run':'echo {n}','hours':1,'sweep':{'n':list(range(9))}}))\n"
+                         "else:\n    d='docs' if 'project: docs' in b else 'src'; os.makedirs(d,exist_ok=True); open(d+'/n','w').close()\n",
+                         limits={"parallel": 4, "agents": 1, "agent_runs": 9, "plan_jobs": 8}, lanes=TWO_LANES, why_split="separate", plan_runs=[])
         p.add({"id": "plan", "task": "t", "plans": True, "retries": 0}, {"id": "a", "task": "t", "lane": "builder"}, {"id": "b", "task": "t", "lane": "docs"})
         self.assertIn("9 jobs planned; limits.plan_jobs is 8", p.run())
+        self.assertIn("at most 8 jobs", (p.root / "runs" / "jobs" / "plan" / "a1.brief.md").read_text(encoding="utf-8"))
         spans = sorted((r["start"], r["start"] + r["seconds"]) for r in p.manifest())
         self.assertTrue(all(b[0] >= a[1] - 0.05 for a, b in zip(spans, spans[1:])), spans)
 
@@ -381,7 +516,7 @@ class TeamTests(Base):
         out = p.run()
         self.assertIn("1 done, 3 waiting, 1 failed", out)
         self.assertIn("agent default failed 3 times in a row without changing anything", out)
-        self.assertIn("changed nothing and its check fails; it said: Login expired", out)
+        self.assertIn("changed nothing; it said: Login expired", out)
         self.assertEqual(sum("agent" in r for r in p.manifest()), 3)
         (p.root / "agent.py").write_text("open('src/m.py','w').write('x = 1 # '+__import__('os').environ['JOB_ID'])\n", encoding="utf-8")
         self.assertIn("4 done, 1 failed", p.run())  # after a repair the waiting tasks go on
@@ -488,12 +623,22 @@ class PlacementTests(unittest.TestCase):
         jobs, empty = {"a": {"id": "a"}, "p": {"id": "p", "plans": True}}, {"agent": "x", "start": 5.0, "end": 6.0, "ok": False, "exit": 0, "files": []}
         for name, rows, want in (
                 ("three empty failures", {"a": [empty] * 3}, True), ("two are not enough", {"a": [empty] * 2}, False),
+                ("no login", {"a": [{**empty, "outage": "401 no"}]}, True), ("a busy service", {"a": [{**empty, "outage": "429 slow down"}]}, False),
                 ("real work that failed", {"a": [empty, empty, {**empty, "files": ["m"]}]}, False), ("a success", {"a": [empty, empty, {**empty, "ok": True}]}, False),
                 ("another agent", {"a": [empty, empty, {**empty, "agent": "y"}]}, False), ("a refused plan is work", {"p": [empty] * 3}, False),
                 ("a planner that crashes", {"p": [{**empty, "exit": 1}] * 3}, True), ("lost with the machine", {"a": [{**empty, "exit": None}] * 3}, False),
                 ("before this run", {"a": [{**empty, "start": 1.0}] * 3}, False)):
             with self.subTest(name):
-                self.assertEqual(devices.broken("x", jobs, rows, 2.0), want)
+                self.assertEqual("run again" in devices.pause("x", jobs, rows, 2.0), want)
+
+    def test_busy_service_is_tried_again_ever_later(self) -> None:
+        jobs, busy = {"a": {"id": "a"}}, {"agent": "x", "start": 5.0, "end": 100.0, "ok": False, "exit": 1, "files": [], "outage": "529 overloaded", "usage": {}}
+        for n, wait in ((1, 60), (2, 120), (4, 480), (9, 1800)):
+            with mock.patch.object(devices.time, "time", return_value=100.0 + wait - 1):
+                self.assertIn(devices.LATER, devices.pause("x", jobs, {"a": [busy] * n}, 0))
+            with mock.patch.object(devices.time, "time", return_value=100.0 + wait + 1):
+                self.assertEqual(devices.pause("x", jobs, {"a": [busy] * n}, 0), "")
+        self.assertEqual(devices.agent_runs({"a": [busy, {**busy, "usage": {"output_tokens": 9}}, {"agent": "x"}, {"exit": 0}]}), 2)
 
     def test_environment(self) -> None:
         env = devices.environment({"cpus": 4}, {"gpus": [1], "gb": 6.0}, {})
@@ -538,6 +683,22 @@ class VerifyTests(Base):
                                         "while not os.path.exists(sys.argv[2] + '.seen'):\n    time.sleep(.05)\n    assert time.time() - t < 20\n", encoding="utf-8")
         self.assertEqual(p("verify"), (0, "verify: 2 ok\n"))
 
+    def test_time_limits_end_everything(self) -> None:
+        slow = "import os,sys,time\nname='beat-'+sys.argv[1]\nif len(sys.argv)>2:\n    import subprocess;subprocess.run([sys.executable,'slow.py',sys.argv[1]])\nwhile True:\n    open(name,'w').write(str(time.time())); time.sleep(.05)\n"
+        p = Project(self.folder(), reviewers={"r": "python slow.py review child"}, checks=[
+            {"id": "ask", "stage": 2, "ask": "ok?", "by": "r", "inputs": ["src"], "minutes": 0.03}, {"id": "late", "stage": 1, "run": "python -c 0"}])
+        (p.root / "slow.py").write_text(slow, encoding="utf-8")
+        self.assertIn("review needed: ask", p("verify", "--review")[1])
+        p.save("harness.json", {**json.loads((p.root / "harness.json").read_text(encoding="utf-8")), "checks": [
+            {"id": "never", "stage": 3, "run": "python -c 0"}, {"id": "slow", "stage": 1, "run": "python slow.py check child", "minutes": 0.03}]})
+        out = p("verify")[1]
+        self.assertIn("slow FAILED (exit time limit", out)
+        self.assertIn("1 later not run", out)  # the cheaper stage goes first, whatever the order in the file
+        time.sleep(0.3)
+        before = [(p.root / f"beat-{n}").read_text() for n in ("review", "check")]
+        time.sleep(0.5)
+        self.assertEqual([(p.root / f"beat-{n}").read_text() for n in ("review", "check")], before)
+
     def test_verdict_must_match_what_was_shown(self) -> None:
         p = Project(self.folder(), checks=self.CHECKS[2:])
         key = p("verify")[1].split("--verdict ")[1].split()[0]
@@ -567,8 +728,26 @@ class VerifyTests(Base):
 
     def test_agent_output(self) -> None:
         self.assertEqual(verify.agent_reply('{"type":"result","is_error":true,"errors":["Reached maximum budget ($1)"]}')[0], "Reached maximum budget ($1)")
-        self.assertEqual(verify.agent_reply('noise\n{"result":"hi","usage":{"output_tokens":2,"x":"y"}}'), ("hi", {"output_tokens": 2}))
-        self.assertEqual(verify.agent_reply("plain"), ("plain", {}))
+        self.assertEqual(verify.agent_reply('noise\n{"result":"hi","usage":{"output_tokens":2,"x":"y"}}'), ("hi", {"output_tokens": 2}, ""))
+        self.assertEqual(verify.agent_reply("plain"), ("plain", {}, ""))
+
+    def test_service_failures_are_told_apart_from_the_task(self) -> None:
+        def claude(status: int | None, text: str, reason: str = "api_error") -> str:
+            return json.dumps({"type": "result", "is_error": True, "terminal_reason": reason, "api_error_status": status, "result": text})
+        cases = [  # texts printed by Claude Code 2.1.337 and Codex 0.174.0 on real or simulated failures
+            (claude(429, "API Error: Request rejected (429) · This request would exceed your rate limit"), "busy"),
+            (claude(None, "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)"), "busy"),
+            (claude(None, "Not logged in · Please run /login"), "repair"), (claude(401, "Invalid API key · Fix external API key"), "repair"),
+            (claude(404, "There's an issue with the selected model (x). It may not exist or you may not have access to it."), "repair"),
+            (claude(400, "prompt is too long"), ""), (claude(None, "Reached maximum budget ($1)", "budget_exhausted"), ""),
+            ('{"type":"error","message":"Reconnecting... 5/5"}\n{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer or basic '
+             'authentication in header, url: https://api.openai.com/v1/responses, cf-ray: a6908fc108b95e9c-ICN"}}', "repair"),
+            ('{"type":"turn.failed","error":{"message":"The \'x\' model is not supported when using Codex with a ChatGPT account."}}', "repair"),
+        ]
+        for text, want in cases:
+            with self.subTest(text):
+                trouble = verify.agent_reply(text)[2]
+                self.assertEqual("" if not trouble else "busy" if devices.BUSY.search(trouble) else "repair", want)
 
 
 class LeanTests(Base):

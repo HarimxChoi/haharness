@@ -9,13 +9,13 @@ EVALUATIVE = [
     r"SOTA\s*(?:가|라고|로)?\s*(?:보기\s*어렵|하기\s*어렵|아니|아님)",
     r"(?:주장|근거|비교|결과|차이|마진)(?:이|가|은|는)?\s*(?:얇|약하|약해|부족)",
     r"근거(?:가|는)?\s*(?:없|부족)",
-    r"과장(?:됐|되었|된|이|일)",
+    r"과장(?:됐|되었|된|이(?!\s*(?:아니|아닙|없))|일)",
     r"\bnot\s+(?:SOTA|state[- ]of[- ]the[- ]art)\b",
-    r"\boverclaim",
+    r"(?<!not )(?<!no )\boverclaim",
     r"\bthin\s+margin\b",
     r"\bnot\s+rate[- ]matched\b",
     r"\b(?:weak|unsupported)\s+(?:claim|evidence|result)\b",
-    r"\bmisleading\b",
+    r"(?<!not )(?<!no )\bmisleading\b",
     r"\b(?:reviewers?|interviewers?)\s+(?:will|would)\s+(?:notice|flag|question|doubt)\b",
 ]
 EVIDENCE_TOOLS = ("WebSearch", "WebFetch", "Read", "Grep", "Glob", "Bash", "PowerShell", "shell", "mcp__")

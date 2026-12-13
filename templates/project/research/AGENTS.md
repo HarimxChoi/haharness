@@ -9,7 +9,7 @@ Research project aiming at a published state of the art. Shared operator priors 
 - Claims: `claims.json` (agents change only `status` and linked `run_ids`)
 - Runs: `runs/manifest.jsonl` (one row per run, including failed runs)
 - Evaluation: `eval/` (scorer, data prep, split hashes, red-team fixtures)
-- Held-out access: `python tools/eval_gate.py --prereg <file> --arm <name> -- <eval command>`
+- Held-out access: `python tools/eval_gate.py --prereg <file> --arm <name> -- <eval command>`; queue it like any run, so the score gets a run ID
 - Paper: `paper/` (numbers from `paper/generated/`, citations from resolved IDs)
 
 ## Commands

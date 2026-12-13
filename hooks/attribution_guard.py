@@ -19,7 +19,7 @@ CHECKS = [
 def main() -> int:
     if os.environ.get("HOOK_PROFILE") == "minimal":
         return 0
-    cmd = command_of(read_input())
+    cmd = command_of(read_input()).replace("\n", " ")
     for pattern, what in CHECKS:
         if re.search(pattern, cmd, re.I):
             return block(f"Blocked: {what}. Commits use '<category>: <noun phrase>' without AI trailers; "

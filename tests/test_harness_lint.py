@@ -2,11 +2,13 @@
 import copy
 import importlib.util
 import itertools
+import sys
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 TEMPLATE = REPO / "templates" / "project" / "auto"
+sys.path.insert(0, str(TEMPLATE / "harness"))
 spec = importlib.util.spec_from_file_location("harness_lint", TEMPLATE / "harness" / "harness_lint.py")
 harness_lint = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(harness_lint)
@@ -66,7 +68,7 @@ class HarnessLintTests(unittest.TestCase):
             "every check its own id": lambda s: s["checks"][1].update(id="tests"),
             "give either run": lambda s: s["checks"][0].update(ask="x", by="r"),
             "needs by and inputs": lambda s: s["checks"][1].update(by=""),
-            "cheapest first": lambda s: s["checks"][0].update(stage=3),
+            "plan_runs: list": lambda s: s.update(plan_runs=[" "]),
             "later stage than every command": lambda s: s["checks"][1].update(stage=1),
             "input '../x'": lambda s: s["checks"][0].update(inputs=["../x"]),
         }

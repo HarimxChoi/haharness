@@ -7,7 +7,7 @@ description: Run research or production work autonomously with few tokens - expe
 
 Scripts do the waiting, running, retrying and checking. An agent is called only to decide or to write code, and it reads short reports instead of logs.
 
-Setup: `python ~/.haharness/tools/new_project.py --profile research|ml|tool [--lean] <dir>` adds `harness/`, `harness.json` and `claims.json` to a new or existing project and never overwrites. Fill in `harness.json`, then run `python harness/verify.py`.
+Setup: `python ~/.haharness/tools/new_project.py --profile research|ml|tool [--lean] <dir>` adds `harness/`, `harness.json` and `claims.json` to a new or existing project, fills in the agent commands found on the machine, and never overwrites. Replace the `<fill in>` parts of `harness.json`, then run `python harness/verify.py`. A project keeps its own copy of the scripts, so results stay reproducible; `new_project.py --update <dir>` brings that copy up to date and touches nothing else.
 
 ## Loop
 
@@ -43,7 +43,7 @@ A job that runs out of GPU memory while sharing is retried alone. Never compare 
 
 ## Choose the agents
 
-Every agent task runs in its own copy of the project, taken from the files as they are now. Finished work is checked in the copy, then merged one task at a time and checked again if the project moved meanwhile. Work that fails or touches files outside its lane never reaches the project; its diff stays in `runs/jobs/<id>/aN.patch`. Your branch and staged files are not touched, and nothing is committed.
+Every agent task runs in its own copy of the project, taken from the files as they are now. Finished work is checked in the copy and merged one task at a time; if the project moved meanwhile, the copy must first pass with both. Work that fails, changes nothing, or touches files outside its lane never reaches the project; its diff stays in `runs/jobs/<id>/aN.patch`. Your branch and staged files are not touched, and nothing is committed.
 
 | Situation | Setup | Effect |
 | --- | --- | --- |
@@ -59,17 +59,13 @@ Every agent task runs in its own copy of the project, taken from the files as th
 {"id": "plan-1", "task": "Reach validation loss below 0.3. Plan the next batch.", "plans": true, "hours": 0.3, "after": ["lr"], "show": "python harness/run_queue.py results loss"}
 ```
 
-`needs` waits for success, `after` waits for the end either way, and `show` puts a command's output in the brief. Starting an agent costs over 100,000 input tokens even for one function, mostly cached, so prefer few, larger tasks. Splitting sequential work costs tokens and usually quality, and `best_of` costs its full multiple, so use both only where the table fits. `python harness/run_queue.py team` shows passes, time and tokens per agent and lane; use it to pick the cheapest agent that does the job.
+`needs` waits for success, `after` waits for the end either way, and `show` puts a command's output in the brief. A planner always sees the queue status, so it learns what failed. A sweep leaves out values that were already queued. Starting an agent costs over 100,000 input tokens even for one function, mostly cached, so prefer few, larger tasks. Splitting sequential work costs tokens and usually quality, and `best_of` costs its full multiple, so use both only where the table fits. `python harness/run_queue.py team` shows passes, time and tokens per agent and lane; use it to pick the cheapest agent that does the job.
 
-Fill in `harness.json`: `agents` (name to command, `default` is used when a lane names none), `reviewers`, `share` (folders git ignores that copies need, such as data or an environment; agents can write to them), and `limits`: `parallel` jobs, `agents` at once, `agent_runs` in total, `plan_jobs` per plan. Commands read the prompt on stdin:
+Fields of `harness.json`: `agents` (name to a command that reads the prompt on stdin; `default` is used when a lane names none), `reviewers`, `share` (folders git ignores that copies need, such as data or an environment; agents can write to them), `plan_runs` (starts of the commands a plan may use, for example `["python train.py"]`; needed for `"plans": true`), and `limits`: `parallel` jobs, `agents` at once, `agent_runs` in total, `plan_jobs` per plan. Add `--model` to a command for a smaller agent. With `--ignore-user-config` Codex skips your MCP servers; on Windows it then also needs `-c windows.sandbox=elevated`. Try each command on one small task before an unattended run.
 
-- Claude Code: `claude -p --output-format json --permission-mode acceptEdits --strict-mcp-config --disable-slash-commands --max-budget-usd 2`, with `--model` for a smaller one
-- Claude Code reviewer: `claude -p --output-format json --agent research-verifier --strict-mcp-config --max-budget-usd 1`
-- Codex: `codex exec -c approval_policy=never --sandbox workspace-write --json -`; as a planner or reviewer with `--sandbox read-only`. Without `approval_policy=never` it waits for approvals nobody gives. `--ignore-user-config` drops your MCP servers; on Windows then add `-c windows.sandbox=elevated`
+What happens when an agent gets no answer: a rate limit, an outage or a lost connection does not use up the task. The queue keeps running other jobs and tries that agent again after 1, 2, 4 up to 30 minutes. A missing login or unknown model stops only that agent, as do three attempts in a row that change nothing; repair it and `run` again.
 
-Try each command on one small task before an unattended run. An agent that ends three times in a row without changing anything, as with an expired login, is paused and its tasks wait; `run` again after the repair.
-
-Limits of this design: copies and lanes catch mistakes, they are not a sandbox. Commands in a plan run with your rights, outside the planning agent's sandbox. Experiments run in the project folder itself, so give an agent task `"after"` a sweep whose code it changes; `compare.py` notes when runs used different code. A reviewer sees only files changed since its last pass, and a verdict counts only for the exact content it saw. Use `"by": "user"` without a reviewer command for decisions a person must make.
+Limits of this design: copies and lanes catch mistakes, they are not a sandbox. `.claude/settings.json` in the project makes Claude Code ask before it edits the evaluator or the harness and refuse to edit run records; a script or another agent can still change them, so `eval_gate.py` compares file hashes and logs each evaluation before its score is shown. Experiments run in the project folder itself, so give an agent task `"after"` a sweep whose code it changes; `compare.py` notes when runs used different code. A reviewer sees only files changed since its last pass, and a verdict counts only for the exact content it saw. Use `"by": "user"` without a reviewer command for decisions a person must make.
 
 ## Evidence for a claim
 

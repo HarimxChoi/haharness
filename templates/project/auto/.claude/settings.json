@@ -1,0 +1,6 @@
+{
+  "permissions": {
+    "ask": ["Edit(/harness.json)", "Edit(/harness/**)", "Edit(/eval/**)", "Edit(/tools/eval_gate.py)"],
+    "deny": ["Edit(/runs/manifest.jsonl)", "Edit(/runs/heldout-log.jsonl)", "Edit(/runs/jobs/**)", "Edit(/runs/reviews/**)"]
+  }
+}
