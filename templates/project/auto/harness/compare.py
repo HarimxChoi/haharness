@@ -2,13 +2,13 @@
 import argparse
 import json
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
+
+from common import ROOT, rows
 
 if TYPE_CHECKING:
     import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
 DRAWS = 20000
 
 
@@ -127,8 +127,7 @@ def main() -> int:
     ap.add_argument("--high", action="store_true", help="higher is better")
     ap.add_argument("--top", type=int, default=10)
     a = ap.parse_args()
-    path = ROOT / "runs" / "manifest.jsonl"
-    runs = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] if path.exists() else []
+    runs = rows(ROOT / "runs" / "manifest.jsonl")
     if a.claims:
         claims = [c for c in json.loads((ROOT / "claims.json").read_text(encoding="utf-8"))["claims"]
                   if c.get("compare") and c.get("status") == "supported"]

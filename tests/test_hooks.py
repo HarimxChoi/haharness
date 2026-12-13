@@ -32,8 +32,13 @@ class GuardTests(unittest.TestCase):
     def test_irreversible_blocks_and_allows(self) -> None:
         blocked = ["rclone purge remote:bucket/x", 'python -c "import shutil; shutil.rmtree(\'out\')"',
                    'ssh vm "rm -rf ~/runs"', "git push --force origin main", "git reset --hard HEAD~1",
-                   "aws s3 rm s3://b/k", "Remove-Item -Recurse ./build", "git push origin :old-branch"]
-        allowed = ["rclone lsjson remote:", "rclone copy a remote:b", "git push origin main", "git status", "ls -la"]
+                   "aws s3 rm s3://b/k", "Remove-Item -Recurse ./build", "git push origin :old-branch",
+                   "rm -r -f out", "rm --recursive --force out", "rm out -fR", "git -C repo push -f", "git -C 'my repo' reset --hard", "git push origin +main",
+                   "cd a && rm -rf b", "ls\nrm -rf b", "rm \\\n -rf b", "curl http://x/#top; rm -rf b", "bash -c 'cd a; rm -rf b'", "echo $(rm -rf b)",
+                   "echo 'rm -rf b' | sh", "find . | xargs rm -rf", "python - <<'EOF'\nimport shutil\nshutil.rmtree('b')\nEOF", "git branch -D old"]
+        allowed = ["rclone lsjson remote:", "rclone copy a remote:b", "git push origin main", "git status", "ls -la", "rm -r out", "git branch -d old",
+                   "git commit -m 'guard: rm -rf and git push --force'", "grep -rn 'rm -rf' .", "echo 'git reset --hard is blocked'", "ls # rm -rf b",
+                   "cat > notes.md <<'EOF'\nNever run rm -rf /\nEOF", "git commit -m \"$(cat <<'EOF'\nfix: it's rm -rf\nEOF\n)\"", "docker run --rm -it x"]
         for cmd in blocked:
             self.assertEqual(run("irreversible_guard.py", bash(cmd), self.home).returncode, 2, cmd)
         for cmd in allowed:
@@ -46,9 +51,20 @@ class GuardTests(unittest.TestCase):
         (appr / "a.json").write_text(json.dumps({"status": "approved", "exact_paths": ["remote:scratch/tmp-123"],
                                                  "expires_utc": "2099-01-01T00:00:00Z"}), encoding="utf-8")
         self.assertEqual(run("irreversible_guard.py", bash(cmd), self.home).returncode, 0)
-        (appr / "a.json").write_text(json.dumps({"status": "approved", "exact_paths": ["remote:scratch/tmp-123"],
-                                                 "expires_utc": "2000-01-01T00:00:00Z"}), encoding="utf-8")
-        self.assertEqual(run("irreversible_guard.py", bash(cmd), self.home).returncode, 2)
+        for expires in ("2000-01-01T00:00:00Z", "2000-01-01T00:00:00", "soon", 5):
+            (appr / "a.json").write_text(json.dumps({"status": "approved", "exact_paths": ["remote:scratch/tmp-123"], "expires_utc": expires}), encoding="utf-8")
+            self.assertEqual(run("irreversible_guard.py", bash(cmd), self.home).returncode, 2, expires)
+
+    def test_approval_covers_only_its_own_path(self) -> None:
+        appr = Path(self.home) / ".haharness" / "approvals"
+        appr.mkdir(parents=True)
+        (appr / "a.json").write_text(json.dumps({"status": "approved", "exact_paths": ["/data/tmp", "C:\\work\\out", "/data/my dir"], "expires_utc": "2099-01-01"}), encoding="utf-8")
+        for cmd, want in (("rm -rf /data/tmp", 0), ("rm -rf /data/tmp/", 0), ("rm -rf 'C:/work/out' /data/tmp", 0), ("rm -rf '/data/my dir'", 0), ("ssh vm 'rm -rf /data/tmp'", 0),
+                          ("python -c \"import shutil; shutil.rmtree('/data/tmp')\"", 0), ("Remove-Item -Recurse -Force C:\\work\\out", 0), ("rd /s /q C:\\work\\out", 0),
+                          ("rm -rf /data/tmp-important", 2), ("rm -rf /data/tmp/../x", 2), ("rm -rf /home # /data/tmp", 2), ("rm -rf /home /data/tmp", 2), ("rm -rf /data", 2),
+                          ("rm -rf /data/tmp && rm -rf /home", 2), ("ls /data/tmp; rm -rf /home", 2), ("python -c \"import shutil; shutil.rmtree('/data/tmp2')\"", 2)):
+            with self.subTest(cmd):
+                self.assertEqual(run("irreversible_guard.py", bash(cmd), self.home).returncode, want)
 
     def test_codex_list_command(self) -> None:
         payload = {"tool_name": "Bash", "tool_input": {"command": ["bash", "-lc", "rclone sync a remote:b"]}}
@@ -84,6 +100,13 @@ class LoopTests(unittest.TestCase):
 
 
 class PromptTests(unittest.TestCase):
+    def test_evidence_gate_reads_negations(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            for text, blocked in (("과장이 있습니다", True), ("과장이 아닙니다", False), ("과장이 없습니다", False), ("This is misleading.", True), ("This is not misleading.", False)):
+                tr = Path(home) / "t.jsonl"
+                tr.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}) + "\n", encoding="utf-8")
+                self.assertEqual("block" in run("evidence_gate.py", {"transcript_path": str(tr)}, home).stdout, blocked, text)
+
     def test_build_first_skips_automated_turns(self) -> None:
         with tempfile.TemporaryDirectory() as home:
             note = "<task-notification> results 1234567890123 </task-notification>"

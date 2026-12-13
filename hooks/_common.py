@@ -1,5 +1,6 @@
 """Shared helpers for haharness hooks (Claude Code and Codex use the same stdin JSON shape)."""
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -21,7 +22,7 @@ def command_of(data: dict) -> str:
     cmd = ti.get("command") if isinstance(ti, dict) else None
     if isinstance(cmd, list):
         cmd = " ".join(str(c) for c in cmd)
-    return (cmd or "").replace("\r", " ").replace("\n", " ")
+    return re.sub(r"[\\`]\n", " ", (cmd or "").replace("\r\n", "\n"))  # a line ending in \ or ` goes on
 
 
 def add_context(event: str, text: str) -> None:

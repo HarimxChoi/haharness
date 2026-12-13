@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -39,12 +40,11 @@ def hash_problems() -> list[str]:
         sorted(f"{k}: not frozen" for k in now if k not in frozen)
 
 
-def prereg_problems(prereg: Path) -> list[str]:
-    if not prereg.is_file():
-        return [f"{prereg} not found"]
+def prereg_problems(rel: str) -> list[str]:
+    if not (ROOT / rel).is_file():
+        return [f"{rel} not found in this project"]
     if git("rev-parse", "--is-inside-work-tree").returncode != 0:
         return []
-    rel = prereg.resolve().relative_to(ROOT).as_posix()
     if git("ls-files", "--error-unmatch", rel).returncode != 0:
         return [f"{rel} is not committed"]
     if git("diff", "--quiet", "HEAD", "--", rel).returncode != 0:
@@ -60,8 +60,14 @@ def allowed(prereg: Path) -> int:
 def used(prereg: str, arm: str, split: str) -> int:
     if not LOG.exists():
         return 0
-    rows = [json.loads(l) for l in LOG.read_text(encoding="utf-8").splitlines() if l.strip()]
-    return sum(r["prereg"] == prereg and r["arm"] == arm and r["split"] == split for r in rows)
+    rows = [json.loads(line) for line in LOG.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return sum(r.get("event") != "end" and r["prereg"] == prereg and r["arm"] == arm and r["split"] == split for r in rows)
+
+
+def record(row: dict) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
 
 
 def main() -> int:
@@ -84,22 +90,21 @@ def main() -> int:
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     if not (a.prereg and a.arm and cmd):
         ap.error("--prereg, --arm and a command after -- are required")
-    problems += prereg_problems(a.prereg)
-    key = a.prereg.as_posix()
-    if a.split == "test" and used(key, a.arm, a.split) >= allowed(a.prereg):
-        problems.append(f"arm '{a.arm}' already used its {allowed(a.prereg)} test evaluation(s) under {key}")
+    path, arm = a.prereg.resolve(), a.arm.strip()  # one spelling, so the same file or arm cannot get a second budget
+    key = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else f"{a.prereg.name} (outside the project)"
+    missing = prereg_problems(key)
+    problems += missing
+    if not missing and a.split == "test" and used(key, arm, a.split) >= allowed(path):
+        problems.append(f"arm '{arm}' already used its {allowed(path)} test evaluation(s) under {key}")
     if problems:
         print("refused:\n- " + "\n- ".join(problems), file=sys.stderr)
         return 2
     t0 = time.time()
+    run = {"ts": int(t0), "prereg": key, "arm": arm, "split": a.split, "job": os.environ.get("JOB_ID")}
+    record({**run, "event": "start", "cmd": cmd, "git_head": git("rev-parse", "HEAD").stdout.strip() or None,  # before any score can be seen
+            "eval_digest": hashlib.sha256(json.dumps(eval_files(), sort_keys=True).encode()).hexdigest()})
     rc = subprocess.run(cmd).returncode
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    head = git("rev-parse", "HEAD").stdout.strip() or None
-    row = {"ts": int(t0), "prereg": key, "arm": a.arm, "split": a.split, "cmd": cmd, "exit": rc,
-           "seconds": round(time.time() - t0, 1), "git_head": head,
-           "eval_digest": hashlib.sha256(json.dumps(eval_files(), sort_keys=True).encode()).hexdigest()}
-    with LOG.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row) + "\n")
+    record({**run, "event": "end", "exit": rc, "seconds": round(time.time() - t0, 1)})
     return rc
 
 

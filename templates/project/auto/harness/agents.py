@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,12 +12,15 @@ from typing import Callable
 
 from common import JOBS, ROOT, RUNS, hold, log_digest
 
-CACHES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".lake", ".ipynb_checkpoints", "node_modules"}  # by-products, never work
+CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".lake", ".ipynb_checkpoints", "node_modules")
+WORK = ["--", ".", ":(exclude,glob)run[s]/**", *(f":(exclude,glob)**/{name}/**" for name in CACHES)]  # never work; git refuses a plain name that is also ignored
+BULK = 200 << 20
 GATE = "python harness/verify.py --no-review"
 TREES = Path(tempfile.gettempdir()) / "harness-copies" / hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
 NOBODY = {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in (("NAME", "harness"), ("EMAIL", "harness@localhost"))}
 PLAN_FORMAT = """Reply with the next jobs, one JSON object per line, or with the single word DONE when the goal is reached.
-Experiment: {"id": "lr", "run": "python train.py --lr {lr} --seed {seed}", "hours": 1, "sweep": {"lr": {"log": [1e-4, 1e-2]}, "seed": [0, 1, 2]}, "samples": 8}
+Experiment: {"id": "lr", "run": "<command> --lr {lr}", "hours": 1, "sweep": {"lr": {"log": [1e-4, 1e-2]}}, "samples": 8}
+  each {name} is filled from "sweep"; list several seeds the same way when the command takes a seed, and use no option it does not have
   optional: "gpus": 1, "gpu_gb": "auto", "cpus": 4, "needs": [ids that must succeed], "after": [ids that must end]
 Agent task: {"id": "loader", "task": "what to change", "lane": "<lane>", "hours": 1}
 Next plan: {"id": "plan-2", "task": "what to decide", "plans": true, "hours": 0.3, "after": ["lr"], "show": "python harness/run_queue.py results loss"}
@@ -25,7 +29,7 @@ Next plan: {"id": "plan-2", "task": "what to decide", "plans": true, "hours": 0.
 
 # ---------- git without touching the user's branch or index ----------
 def git(folder: Path, *args: str, text: str | None = None, env: dict[str, str] | None = None) -> str:
-    r = subprocess.run(["git", "-C", str(folder), "--literal-pathspecs", *args], input=text, capture_output=True, text=True,
+    r = subprocess.run(["git", "-C", str(folder), *args], input=text, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", env={**os.environ, **(env or {})})
     if r.returncode:
         raise RuntimeError(f"git {args[0]}: {r.stderr.strip()[-300:]}")
@@ -41,25 +45,35 @@ def has_commit() -> bool:
 
 def freeze(folder: Path) -> str:
     """Commit object with every file as it is now, also uncommitted and new ones, without changing branch or index."""
+    new = {f: (folder / f).stat().st_size for f in git(folder, "ls-files", "-o", "--exclude-standard", "-z", *WORK).split("\0") if f and (folder / f).is_file()}
+    if sum(new.values()) > BULK:
+        big = max(new, key=lambda f: new[f])
+        raise RuntimeError(f"{sum(new.values()) >> 20} MB of new files that git does not ignore, the largest {big}; add them to .gitignore, and to share if agents need them")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         index = Path(tmp) / "index"
         current = Path(git(folder, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
         if current.exists():
             shutil.copy2(current, index)
         env = {"GIT_INDEX_FILE": str(index), **NOBODY}
-        git(folder, "-c", "core.safecrlf=false", "add", "-A", env=env)
+        git(folder, "-c", "core.safecrlf=false", "add", "-A", *WORK, env=env)
         tree = git(folder, "write-tree", env=env).strip()
         return git(folder, "commit-tree", tree, "-p", "HEAD", "-m", "harness snapshot", env=env).strip()
 
 
 def names(a: str, b: str) -> list[str]:
-    return [n for n in git(ROOT, "diff", "--name-only", "--no-renames", "-z", a, b).split("\0") if n and not CACHES & set(n.split("/"))]
+    return [n for n in git(ROOT, "diff", "--name-only", "--no-renames", "-z", a, b, *WORK).split("\0") if n]
 
 
 def code_version() -> str:
-    """One short hash for all project files except run records and caches."""
-    rows = [r for r in git(ROOT, "ls-tree", "-r", "-z", freeze(ROOT)).split("\0")
-            if r and not r.split("\t", 1)[1].startswith("runs/") and not CACHES & set(r.split("\t", 1)[1].split("/"))]
+    """One short hash for all project files except run records and caches; empty when git cannot read them, for example a locked file."""
+    if not has_commit():
+        return ""
+    try:
+        frozen = freeze(ROOT)
+    except (OSError, RuntimeError) as e:
+        print(f"code version not recorded: {e}")
+        return ""
+    rows = [r for r in git(ROOT, "ls-tree", "-r", "-z", frozen).split("\0") if r and "\truns/" not in r]
     return hashlib.sha256("\0".join(rows).encode()).hexdigest()[:12]
 
 
@@ -68,7 +82,7 @@ def carry(files: list[str], source: str, folder: Path) -> None:
     there = set(git(ROOT, "ls-tree", "-r", "--name-only", "-z", source).split("\0"))
     keep = [f for f in files if f in there]
     if keep:
-        git(folder, "restore", f"--source={source}", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul", text="\0".join(keep))
+        git(folder, "--literal-pathspecs", "restore", f"--source={source}", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul", text="\0".join(keep))
     for f in set(files) - there:
         (folder / f).unlink(missing_ok=True)
 
@@ -103,6 +117,9 @@ def open_copy(job: dict, n: int, tries: list[dict], config: dict) -> tuple[Path,
     close_copy(tree, config.get("share", []))
     git(ROOT, "worktree", "prune")
     git(ROOT, "worktree", "add", "--detach", "--force", str(tree), base)
+    if (RUNS / "manifest.jsonl").exists():  # the checks of a copy need the finished runs, also when git ignores them
+        (tree / "runs").mkdir(exist_ok=True)
+        shutil.copy2(RUNS / "manifest.jsonl", tree / "runs")
     for share in config.get("share", []):
         if (ROOT / share).exists() and not (tree / share).exists():
             link(ROOT / share, tree / share)
@@ -125,38 +142,51 @@ def collect(tree: Path, base: str, lane: dict | None, shares: list[str]) -> tupl
     return result, [n for n in changed if inside(n, lane)], [n for n in changed if not inside(n, lane)]
 
 
-def merge(files: list[str], base: str, result: str, gate: Callable[[Path], bool]) -> str:
-    """Bring finished files into the project one task at a time; take them out again if the combination fails."""
+def merge(files: list[str], base: str, result: str, tree: Path, gate: Callable[[], bool]) -> str:
+    """Bring finished files into the project, one task at a time; if the project moved, the copy first has to pass with both."""
     while not (lock := hold(RUNS / "merge.lock")):
         time.sleep(0.2)
     try:
         now = freeze(ROOT)
-        moved = [n for n in names(base, now) if not n.startswith("runs/")]
-        clash = sorted(set(moved) & set(files))
+        moved, late = names(base, now), []
+        if moved and files and not set(moved) & set(files):
+            carry(files, result, tree)
+            carry(moved, now, tree)
+            if not gate():
+                return f"passes alone but fails together with newer changes in {', '.join(moved[:8])}"
+            late = names(now, freeze(ROOT))
+        clash = sorted({*moved, *late} & set(files))
         if clash:
             return f"the project changed the same files meanwhile: {', '.join(clash[:8])}"
         carry(files, result, ROOT)
-        if moved and files and not gate(ROOT):
-            edited = set(names(result, freeze(ROOT)))  # a file the user changed during the check stays as the user left it
-            carry([f for f in files if f not in edited], now, ROOT)
-            return f"passes alone but fails together with newer changes in {', '.join(moved[:8])}"
         return ""
     finally:
         lock.close()
 
 
 # ---------- what the agent is told, and what it answers ----------
-def choose(job: dict, lane: dict | None, n: int) -> str:
-    """Agent for attempt n; a list starts with the first and moves on after each failure."""
+def failures(tries: list[dict]) -> int:
+    """Tries that say something about the task; when the model service was down, the task is not to blame."""
+    return sum("outage" not in t for t in tries)
+
+
+def plan_limit(config: dict) -> int:
+    return config.get("limits", {}).get("plan_jobs", 50)
+
+
+def choose(job: dict, lane: dict | None, failed: int) -> str:
+    """Agent for the next attempt; a list starts with the first and moves on after each failure."""
     choice = job.get("agent") or (lane or {}).get("agent") or "default"
-    return choice if isinstance(choice, str) else choice[min(n, len(choice)) - 1]
+    return choice if isinstance(choice, str) else choice[min(failed, len(choice) - 1)]
 
 
 def brief(job: dict, lane: dict | None, config: dict, tries: list[dict], kept: bool, shown: str) -> str:
     text = f"{job['task']}\n\n"
     if job.get("plans"):
         lanes = "; ".join(f"{one['id']} ({one['job']})" for one in config["lanes"])
-        text += f"{PLAN_FORMAT}Lanes: {lanes}. GPUs: {config.get('resources', {}).get('gpus', [])}. Use new ids. Change no files.\n"
+        text += (f"{PLAN_FORMAT}Every command must be a single one that starts with one of: {'; '.join(config['plan_runs']) or 'none, plan agent tasks only'}.\n"
+                 f"Lanes: {lanes}. GPUs: {config.get('resources', {}).get('gpus', [])}. "
+                 f"Use new ids, at most {plan_limit(config)} jobs counting every sweep value and the next plan. Change no files.\n")
     else:
         text += (f"Your part of this project: {lane['job']}\nChange files only under: {', '.join(lane['writes'])}\n"
                  f"Finished when this passes: {job.get('done_when', GATE)}\n"
@@ -164,7 +194,7 @@ def brief(job: dict, lane: dict | None, config: dict, tries: list[dict], kept: b
                  "Do not start long experiments; name the command in your last lines instead.\n"
                  "End with at most 5 lines: what changed and what is left.\n")
     if shown:
-        text += f"\nOutput of `{job['show']}`:\n{shown[-3000:]}\n"
+        text += f"\n{shown}\n"
     if tries:
         tail = log_digest(JOBS / job["id"] / f"a{tries[-1]['attempt']}.log", agent=True)
         text += f"\nThe last attempt failed: {tries[-1].get('why', '')}\n" + "\n".join(tail) \
@@ -184,3 +214,11 @@ def planned(reply: str) -> tuple[list[dict], str]:
     if not rows and "DONE" not in reply.split():
         return [], "no jobs and no DONE in the reply"
     return rows, ""
+
+
+def outside(jobs: list[dict], allowed: list[str]) -> list[str]:
+    """Planned commands the project did not allow. They would run with the user's rights, outside the planner's sandbox."""
+    starts = tuple(f"{a.strip()} " for a in [*allowed, "python harness/run_queue.py results"])
+    return [f"{job['id']}: {key} '{text[:80]}' is not a single command that starts with an entry of plan_runs in harness.json"
+            for job in jobs for key in ("run", "done_when", "score", "show") if (text := str(job.get(key) or ""))
+            and (re.search(r"[;&|<>`$\r\n]", text) or not f"{text} ".startswith(starts))]

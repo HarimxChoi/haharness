@@ -4,10 +4,14 @@ import re
 import shutil
 import subprocess
 import threading
+import time
+from itertools import takewhile
 
-from agents import choose
+from agents import choose, failures
 
 BREAK = 3
+LATER = "next try at"
+BUSY = re.compile(r"\b(408|409|429|5\d\d)\b|rate.?limit|usage limit|hit your|overloaded|capacity|connect|timed? ?out|sending request", re.I)
 OOM = re.compile(r"out of memory|OutOfMemoryError|CUDA_ERROR_OUT_OF_MEMORY|RESOURCE_EXHAUSTED", re.I)
 THREADS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 
@@ -64,11 +68,23 @@ def need_gb(job: dict, tries: dict[str, list[dict]], groups: dict[str, list[str]
     return None, ""
 
 
-def broken(agent: str, jobs: dict[str, dict], tries: dict[str, list[dict]], since: float) -> bool:
-    """True when an agent's last attempts all ended empty-handed, as with an expired login, so the queue does not burn its tasks."""
-    ended = sorted((a["end"], not a["ok"] and not a.get("files") and (a["exit"] != 0 or not jobs[n].get("plans")))
-                   for n, rows in tries.items() for a in rows if a.get("agent") == agent and "end" in a and a["start"] >= since and a.get("exit") is not None)
-    return len(ended) >= BREAK and all(empty for _, empty in ended[-BREAK:])
+def agent_runs(tries: dict[str, list[dict]]) -> int:
+    """Attempts that count toward limits.agent_runs: all but those whose model service failed before it did any work."""
+    return sum("agent" in a and ("outage" not in a or a["usage"].get("output_tokens", 0) > 0) for found in tries.values() for a in found)
+
+
+def pause(agent: str, jobs: dict[str, dict], tries: dict[str, list[dict]], since: float) -> str:
+    """Why an agent gets no work now: its service is busy (tried again ever later), or it needs a repair and a new run."""
+    last = sorted(((a, jobs[n]) for n, found in tries.items() for a in found if a.get("agent") == agent and "end" in a and a["start"] >= since
+                   and a.get("exit") is not None), key=lambda x: -x[0]["end"])
+    down = len(list(takewhile(lambda x: "outage" in x[0], last)))
+    if down and BUSY.search(last[0][0]["outage"]):
+        until = last[0][0]["end"] + min(60 * 2 ** (down - 1), 1800)
+        return "" if time.time() > until else f"agent {agent} is out of service ({last[0][0]['outage'][:90]}), {LATER} {time.strftime('%H:%M', time.localtime(until))}"
+    if down:
+        return f"agent {agent} cannot work ({last[0][0]['outage'][:90]}); repair it, then run again"
+    empty = [not a["ok"] and not a.get("files") and (a["exit"] != 0 or not job.get("plans")) for a, job in last[:BREAK]]
+    return f"agent {agent} failed {BREAK} times in a row without changing anything; check its command and login, then run again" if sum(empty) == BREAK else ""
 
 
 def place(job: dict, placed: dict[str, dict], jobs: dict[str, dict], tries: dict[str, list[dict]], groups: dict[str, list[str]],
@@ -92,13 +108,11 @@ def place(job: dict, placed: dict[str, dict], jobs: dict[str, dict], tries: dict
     if job.get("task"):
         if sum(bool(j.get("task")) for j in active) >= limits.get("agents", len(active) + 1):
             return None, "limits.agents is reached"
-        used = sum(len(tries[n]) for n, j in jobs.items() if j.get("task"))
-        used += sum(1 for n, p in placed.items() if jobs[n].get("task") and p.get("new"))
-        if used >= limits.get("agent_runs", 0):
+        if agent_runs(tries) + sum(1 for n, p in placed.items() if jobs[n].get("task") and p.get("new")) >= limits.get("agent_runs", 0):
             return None, "limits.agent_runs is reached"
-        agent = choose(job, next((one for one in config.get("lanes", []) if one["id"] == job.get("lane")), None), len(tries[job["id"]]) + 1)
-        if broken(agent, jobs, tries, since):
-            return None, f"agent {agent} failed {BREAK} times in a row without changing anything; check its command and login, then run again"
+        agent = choose(job, next((one for one in config.get("lanes", []) if one["id"] == job.get("lane")), None), failures(tries[job["id"]]))
+        if reason := pause(agent, jobs, tries, since):
+            return None, reason
     if not job.get("gpus"):
         return {"gpus": [], "gb": None}, ""
     gb, reason = need_gb(job, tries, groups, set(placed))

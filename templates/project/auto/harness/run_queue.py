@@ -3,19 +3,22 @@ import argparse
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import IO
 
 import agents
 import devices
+import harness_lint
 import sweep
-from common import JOBS, ROOT, RUNS, agent_reply, command, held, hold, load, log_digest, read, save
+from common import JOBS, ROOT, RUNS, agent_reply, command, execute, held, hold, load, log_digest, read, rows, save
 
 STOP = RUNS / "STOP"
+MANIFEST = RUNS / "manifest.jsonl"
+ENDED: dict[Path, dict] = {}  # an attempt that ended never changes, so it is read once
 
 
 # ---------- files and locks ----------
@@ -25,10 +28,10 @@ def result_rows(job: dict) -> list[dict]:
     if not path.exists():
         return []
     data = read(path)
-    rows, params = data if isinstance(data, list) else [data], job["params"]
-    if not all(isinstance(r, dict) for r in rows) or (len(params) > 1 and len(rows) != len(params)):
+    found, params = data if isinstance(data, list) else [data], job["params"]
+    if not all(isinstance(r, dict) for r in found) or (len(params) > 1 and len(found) != len(params)):
         raise ValueError(f"result.json needs one object per config ({len(params) or 1})")
-    return [{**(params[i] if i < len(params) else {}), **r} for i, r in enumerate(rows)]
+    return [{**(params[i] if i < len(params) else {}), **r} for i, r in enumerate(found)]
 
 
 # ---------- state, always derived from the job folders ----------
@@ -38,7 +41,10 @@ def load_jobs() -> dict[str, dict]:
 
 
 def attempts(job_id: str) -> list[dict]:
-    return [read(p) for p in sorted((JOBS / job_id).glob("a*.json"), key=lambda p: int(p.stem[1:]))]
+    paths = sorted((JOBS / job_id).glob("a*.json"), key=lambda p: int(p.stem[1:]))
+    found = {p: ENDED.get(p) or read(p) for p in paths}
+    ENDED.update({p: a for p, a in found.items() if "end" in a})
+    return list(found.values())
 
 
 def own_state(job: dict) -> str:
@@ -53,7 +59,7 @@ def own_state(job: dict) -> str:
 def settled(job: dict, tries: list[dict]) -> str:
     if tries and tries[-1].get("ok"):
         return "done"
-    return "failed" if len(tries) > job["retries"] else "waiting"
+    return "failed" if agents.failures(tries) > job["retries"] else "waiting"
 
 
 def states(jobs: dict[str, dict]) -> dict[str, str]:
@@ -66,20 +72,31 @@ def states(jobs: dict[str, dict]) -> dict[str, str]:
 
 
 # ---------- adding work ----------
+def work(job: dict) -> tuple:
+    """What a command job computes; packed jobs name their own folder, which does not make them different."""
+    return job["run"].replace(f"runs/jobs/{job['id']}/", "") if job.get("run") else None, job["params"]
+
+
+def agent_problems(job: dict, config: dict) -> list[str]:
+    """What an agent task needs from harness.json and git; asked again when it starts, because both can change meanwhile."""
+    lane = next((one for one in config["lanes"] if one["id"] == job.get("lane")), None)
+    out = [] if lane or job.get("plans") else [f"lane '{job.get('lane')}' is not in harness.json"]
+    asked = [agents.choose(job, lane, n) for n in range(8)]
+    out += [f"agent '{a}' is not in agents in harness.json" for a in dict.fromkeys(asked) if not config.get("agents", {}).get(a)]
+    if job.get("plans") and not isinstance(config.get("plan_runs"), list):
+        out.append("a planning task needs plan_runs in harness.json: the starts of the commands a plan may use, or [] for agent tasks only")
+    if not agents.has_commit() or agents.git(ROOT, "rev-parse", "--show-prefix").strip():
+        out.append("agent tasks need this folder to be a git repository of its own with a commit, because each works in a copy")
+    return out
+
+
 def job_problems(job: dict, jobs: dict[str, dict], config: dict) -> list[str]:
     name, out = str(job.get("id")), []
     if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,80}", name) or name.casefold() in {j.casefold() for j in jobs}:
         out.append("needs a new id made of letters, digits, . _ -")
     if sum(bool(job.get(k)) for k in ("run", "task", "pick")) != 1:
         out.append("give either run (a command) or task (text for an agent)")
-    if job.get("task"):
-        lane = next((one for one in config["lanes"] if one["id"] == job.get("lane")), None)
-        if not lane and not job.get("plans"):
-            out.append(f"lane '{job.get('lane')}' is not in harness.json")
-        asked = [agents.choose(job, lane, n) for n in range(1, 9)]
-        out += [f"agent '{a}' is not in agents in harness.json" for a in dict.fromkeys(asked) if not config.get("agents", {}).get(a)]
-        if not agents.has_commit():
-            out.append("agent tasks need a git repository with a commit, because each works in its own copy")
+    out += agent_problems(job, config) if job.get("task") else []
     if not (isinstance(job.get("hours"), (int, float)) and job["hours"] > 0):
         out.append("needs hours, the time limit")
     if not (isinstance(job.get("retries", 1), int) and job.get("retries", 1) >= 0):
@@ -95,38 +112,41 @@ def job_problems(job: dict, jobs: dict[str, dict], config: dict) -> list[str]:
         out.append("asks for more CPU cores than there are")
     out += [f"slot '{r}' is not in resources.slots or too small" for r, n in job.get("uses", {}).items() if n > have.get("slots", {}).get(r, 0)]
     out += [f"{k} unknown job '{n}'" for k in ("needs", "after") for n in job.get(k, []) if n not in jobs]
-    twin = next((j["id"] for j in jobs.values() if job.get("run") and (j.get("run"), j["params"]) == (job["run"], job["params"])
-                 or job.get("run") and len(job["params"]) > 1 and j["params"] == job["params"] and j["group"] != job["group"]), None)
-    if twin and not job.get("again"):
-        out.append(f"same command as {twin}; set \"again\": true to repeat it")
     return [f"{name}: {p}" for p in out]
 
 
-def add(rows: list[dict]) -> list[str]:
-    """Add all rows or none."""
+def add(wanted: list[dict]) -> list[str]:
+    """Add all rows or none; a sweep leaves out values that are already queued or done."""
     while not (lock := hold(RUNS / "add.lock")):
         time.sleep(0.1)
     try:
-        return add_locked(rows)
+        return add_locked(wanted)
     finally:
         lock.close()
 
 
-def add_locked(rows: list[dict]) -> list[str]:
-    config, jobs, out = load(), load_jobs(), []
-    ready = []
+def add_locked(wanted: list[dict]) -> list[str]:
+    config, jobs, ready, known = load(), load_jobs(), [], []
+    out = harness_lint.problems(config) if any(row.get("task") for row in wanted) else []
     order = max((j["order"] for j in jobs.values()), default=0)
-    for row in rows:
+    for row in wanted:
         bad = sweep.problems(row)
         out += [f"{row.get('id')}: {p}" for p in bad]
-        for job in [] if bad else sweep.expand(row):
+        made, same = [] if bad else sweep.expand(row), []
+        for job in made:
+            twin = next((j["id"] for j in jobs.values() if job.get("run") and work(j) == work(job)), None)
+            if twin and not job.get("again"):
+                same.append(f"{job['id']}: same command as {twin}; set \"again\": true to repeat it")
+                continue
             links = {k: [m for n in job.get(k, []) for m in ([n] if n in jobs else [j for j in jobs if jobs[j]["group"] == n] or [n])]
                      for k in ("needs", "after")}  # a sweep's name stands for all its jobs
             job = {"retries": 1, **job, **links, "order": (order := order + 1)}
             out += job_problems(job, jobs, config)
             ready.append(job)
             jobs[str(job["id"])] = job
+        out, known = (out + same, known) if len(same) == len(made) else (out, known + same)
     if not out:
+        print(*(f"left out {text}" for text in known), sep="\n", end="\n" * bool(known))
         for job in ready:
             (JOBS / job["id"]).mkdir(parents=True)
             save(JOBS / job["id"] / "params.json", job["params"])
@@ -135,41 +155,13 @@ def add_locked(rows: list[dict]) -> list[str]:
 
 
 # ---------- one attempt, in its own process ----------
-def kill_tree(proc: subprocess.Popen) -> None:
-    if os.name == "nt":
-        if proc.poll() is None:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-        return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):  # macOS says "not permitted" when only ended processes are left
-            return
-        deadline = time.time() + 20
-        while proc.poll() is None and time.time() < deadline:
-            time.sleep(0.2)
-
-
-def execute(text: str, log: IO, hours: float, lock: IO, env: dict[str, str], stdin: Path | None = None, cwd: Path = ROOT) -> int | str:
-    with (stdin or Path(os.devnull)).open("rb") as source:
-        extra = {} if os.name == "nt" else {"start_new_session": True, "pass_fds": (lock.fileno(),)}
-        proc = subprocess.Popen(command(text), shell=True, cwd=cwd, stdin=source, stdout=log, stderr=subprocess.STDOUT,
-                                env=env, **extra)
-        try:
-            return proc.wait(timeout=hours * 3600)
-        except subprocess.TimeoutExpired:
-            return "time limit"
-        finally:
-            kill_tree(proc)
-
-
 def run_command(job: dict, row: dict, log: IO, lock: IO, env: dict[str, str]) -> str:
     """Run an experiment; returns why it failed, or nothing."""
     (JOBS / job["id"] / "result.json").unlink(missing_ok=True)
     meter = devices.Meter(row["gpus"]) if row["gpus"] and row["gb"] is None else None
     if meter:
         meter.start()
-    row["exit"] = execute(job["run"], log, job["hours"], lock, env)
+    row["exit"] = execute(job["run"], log, job["hours"], env=env, lock=lock)
     row |= meter.finish() if meter else {}
     if row["exit"] != 0:
         return "time limit" if row["exit"] == "time limit" else f"exit {row['exit']}"
@@ -178,51 +170,60 @@ def run_command(job: dict, row: dict, log: IO, lock: IO, env: dict[str, str]) ->
     except ValueError as e:
         return f"unreadable result: {e}"
     gate = job.get("done_when")
-    code = execute(gate, log, 1, lock, env) if gate else 0
+    code = execute(gate, log, 1, env=env, lock=lock) if gate else 0
     return "" if code == 0 else f"finished, but its check failed (exit {code})"
 
 
 def run_agent(job: dict, tries: list[dict], row: dict, log: IO, lock: IO, env: dict[str, str]) -> str:
     """Let an agent work in its own copy, check the copy, then merge it; returns why it failed, or nothing."""
     config, folder, n = load(), JOBS / job["id"], row["attempt"]
+    if bad := harness_lint.problems(config) + agent_problems(job, config):
+        return "not started: " + "; ".join(bad[:4])
     lane = next((one for one in config["lanes"] if one["id"] == job.get("lane")), None)
     shares, gate, log_path = config.get("share", []), job.get("done_when", agents.GATE), folder / f"a{n}.log"
     tree, row["base"], kept = agents.open_copy(job, n, tries, config)
     try:
         env = {**env, "PROJECT_ROOT": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
-        shown = subprocess.run(command(job["show"]), shell=True, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace").stdout if job.get("show") else ""
+        shown = f"The queue now:\n{status()}\n" if job.get("plans") else ""  # a planner must see what failed, not only the scores
+        if job.get("show"):
+            r = subprocess.run(command(job["show"]), shell=True, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            shown += f"Output of `{job['show']}`:\n{r.stdout[-3000:]}"
         note = folder / f"a{n}.brief.md"
         note.write_text(agents.brief(job, lane, config, tries, kept, shown), encoding="utf-8")
-        row["exit"] = execute(config["agents"][row["agent"]], log, job["hours"], lock, env, note, tree)
-        reply, row["usage"] = agent_reply(log_path.read_text(encoding="utf-8", errors="replace"))
+        row["exit"] = execute(config["agents"][row["agent"]], log, job["hours"], tree, env, note, lock)
+        reply, row["usage"], trouble = agent_reply(log_path.read_text(encoding="utf-8", errors="replace"))
         (folder / "reply.md").write_text(reply[-20000:], encoding="utf-8")
         row["result"], row["files"], stray = agents.collect(tree, row["base"], lane, shares)
         (folder / f"a{n}.patch").write_text(agents.git(ROOT, "diff", "--binary", row["base"], row["result"]), encoding="utf-8")
+        if trouble and row["exit"] != 0:
+            row["outage"] = " ".join(trouble.split())[:200]
+            return f"its service failed: {row['outage']}"
+        said = " ".join(reply.split())
         if stray:
             return f"changed files outside its lane: {', '.join(stray[:8])}"
         if row["exit"] != 0:
-            return "time limit" if row["exit"] == "time limit" else f"exit {row['exit']}; it said: {' '.join(reply.split())[-200:]}"
+            return "time limit" if row["exit"] == "time limit" else f"exit {row['exit']}; it said: {said[-200:]}"
         if job.get("plans"):
-            rows, why = agents.planned(reply)
-            limit = config.get("limits", {}).get("plan_jobs", 50)
-            size = sum(len(sweep.expand(r)) for r in rows if not sweep.problems(r)) if not why else 0
-            bad = [why] if why else [f"{size} jobs planned; limits.plan_jobs is {limit}"] if size > limit else add(rows)
+            plan, why = agents.planned(reply)
+            limit = agents.plan_limit(config)
+            size = [j for r in plan if not sweep.problems(r) for j in sweep.expand(r)]
+            bad = [why] if why else [f"{len(size)} jobs planned; limits.plan_jobs is {limit}"] if len(size) > limit \
+                else agents.outside(size, config["plan_runs"]) or add(plan)
             return "plan refused: " + "; ".join(bad[:6]) if bad else ""
-        code = execute(gate, log, 1, lock, env, cwd=tree)
-        if code != 0 and not row["files"]:
-            return f"changed nothing and its check fails; it said: {' '.join(reply.split())[:200]}"
+        if not row["files"] and not job.get("done_when"):  # the project's own checks passed before, so they prove nothing here
+            return f"changed nothing; it said: {said[:200]}"
+        code = execute(gate, log, 1, tree, env, lock=lock)
         if code != 0:
-            return f"finished, but its check failed (exit {code})"
+            return f"finished, but its check failed (exit {code})" + ("" if row["files"] else f"; it changed nothing and said: {said[:200]}")
         if job.get("candidate"):
             mark = log_path.stat().st_size
-            code = execute(job["score"], log, 1, lock, env, cwd=tree)
+            code = execute(job["score"], log, 1, tree, env, lock=lock)
             found = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", log_path.read_bytes()[mark:].decode("utf-8", "replace"))
             if code != 0 or not found:
                 return "its score command gave no number"
             row["score"] = float(found[-1])
             return ""
-        return agents.merge(row["files"], row["base"], row["result"], lambda where: execute(gate, log, 1, lock, env, cwd=where) == 0)
+        return agents.merge(row["files"], row["base"], row["result"], tree, lambda: execute(gate, log, 1, tree, env, lock=lock) == 0)
     finally:
         agents.close_copy(tree, shares)
 
@@ -230,10 +231,13 @@ def run_agent(job: dict, tries: list[dict], row: dict, log: IO, lock: IO, env: d
 def pick_best(job: dict, row: dict, log: IO, lock: IO, env: dict[str, str]) -> str:
     """Merge the best passing candidate; if it no longer fits the project, try the next one."""
     done = [(c, tries[-1]) for c in job["pick"] if (tries := attempts(c)) and tries[-1].get("ok")]
-    why = "no candidate passed its check"
+    why, config, gate = "no candidate passed its check", load(), job.get("done_when", agents.GATE)
     for name, last in sorted(done, key=lambda x: x[1]["score"], reverse=job["better"] == "high"):
-        gate = job.get("done_when", agents.GATE)
-        why = agents.merge(last["files"], last["base"], last["result"], lambda where: execute(gate, log, 1, lock, env, cwd=where) == 0)
+        tree, _, _ = agents.open_copy(job, row["attempt"], [last], config)
+        try:
+            why = agents.merge(last["files"], last["base"], last["result"], tree, lambda: execute(gate, log, 1, tree, env, lock=lock) == 0)
+        finally:
+            agents.close_copy(tree, config.get("share", []))
         log.write(f"{name} score {last['score']}: {why or 'merged'}\n".encode())
         if not why:
             row["picked"], row["score"] = name, last["score"]
@@ -256,12 +260,12 @@ def attempt(job_id: str, place: dict) -> int:
     n, start, config = len(tries) + 1, time.time(), load()
     row = {"attempt": n, "start": start, "exit": 0, **place}
     if job.get("task"):
-        row["agent"] = agents.choose(job, next((one for one in config["lanes"] if one["id"] == job.get("lane")), None), n)
+        row["agent"] = agents.choose(job, next((one for one in config["lanes"] if one["id"] == job.get("lane")), None), agents.failures(tries))
     env = {**os.environ, "JOB_ID": job_id, "JOB_DIR": str(folder), "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8",
            **devices.environment(job, place, config)}
     save(folder / f"a{n}.json", row)
     log_path = folder / f"a{n}.log"
-    with log_path.open("wb") as log:
+    with log_path.open("wb", buffering=0) as log:  # commands write to the same file
         try:
             why = run_command(job, row, log, lock, env) if job.get("run") else pick_best(job, row, log, lock, env) if job.get("pick") \
                 else run_agent(job, tries, row, log, lock, env)
@@ -279,8 +283,7 @@ def attempt(job_id: str, place: dict) -> int:
 # ---------- the loop ----------
 def record(jobs: dict[str, dict]) -> None:
     """One manifest row per finished or lost attempt; only the runner writes this file."""
-    path = RUNS / "manifest.jsonl"
-    seen = {json.loads(r).get("run_id") for r in path.read_text(encoding="utf-8").splitlines() if r.strip()} if path.exists() else set()
+    seen = {r.get("run_id") for r in rows(MANIFEST)}
     for name, job in jobs.items():
         for a in attempts(name):
             run_id = f"{name}/a{a['attempt']}"
@@ -298,9 +301,9 @@ def record(jobs: dict[str, dict]) -> None:
                    "seconds": a.get("seconds"), "group": job["group"],
                    "run": job.get("run") or (f"agent: {job['task'][:200]}" if job.get("task") else f"best of {len(job['pick'])}"),
                    "gpus": a.get("gpus", []), "shared": a.get("gb") is not None, "usage": a.get("usage", {}),
-                   **{k: a[k] for k in ("code", "agent", "score", "picked", "files") if k in a},
+                   **{k: a[k] for k in ("code", "agent", "score", "picked", "files", "outage") if k in a},
                    "results": result_rows(job) if a["ok"] else []}
-            with path.open("a", encoding="utf-8") as f:
+            with MANIFEST.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row) + "\n")
 
 
@@ -318,9 +321,11 @@ def run(hours: float | None, poll: float) -> int:
     if not lock:
         print("another runner is already working on this queue")
         return 1
-    began, children = time.time(), {}
+    began, children, config = time.time(), {}, load()
     while True:
-        config, jobs = load(), load_jobs()
+        with suppress(ValueError):  # harness.json is being edited; keep the last good one
+            config = load()
+        jobs, resting = load_jobs(), False
         record(jobs)
         now = states(jobs)
         tries, groups, placed = picture(jobs, now)
@@ -334,17 +339,18 @@ def run(hours: float | None, poll: float) -> int:
                 if name in placed or now[name] != "waiting" or any(now[n] != "done" for n in job["needs"]) \
                         or any(now[n] in ("waiting", "running") for n in job["after"]):
                     continue
-                spot, _ = devices.place(job, placed, jobs, tries, groups, config, gpus, began)
+                spot, reason = devices.place(job, placed, jobs, tries, groups, config, gpus, began)
+                resting = resting or devices.LATER in reason
                 if spot:
-                    version = agents.code_version() if version is None and agents.has_commit() else version
-                    spot["code"] = version or ""
+                    version = agents.code_version() if version is None else version
+                    spot["code"] = version
                     flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
                     child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "_attempt", name, json.dumps(spot)],
                                              cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                              stderr=subprocess.DEVNULL, **flags)
                     children[name] = child, {**spot, "tries": len(tries[name])}
                     placed[name] = {**spot, "new": True}
-        if not placed:
+        if not placed and not resting:
             break
         time.sleep(poll)
     record(load_jobs())
@@ -354,13 +360,13 @@ def run(hours: float | None, poll: float) -> int:
 
 
 # ---------- short reports ----------
-def status(rows: int = 12) -> str:
+def status(most: int = 12) -> str:
     jobs, config = load_jobs(), load()
     now = states(jobs)
     tries, groups, placed = picture(jobs, now)
     gpus = devices.gpu_info() if config.get("resources", {}).get("gpus") else {}
     count = {s: sum(v == s for v in now.values()) for s in ("done", "running", "waiting", "failed", "blocked")}
-    used, limit = sum(len(tries[n]) for n, j in jobs.items() if j.get("task")), config.get("limits", {}).get("agent_runs", 0)
+    used, limit = devices.agent_runs(tries), config.get("limits", {}).get("agent_runs", 0)
     head = ", ".join(f"{n} {s}" for s, n in count.items() if n or s == "done") + f" | agent runs {used}/{limit}" \
         + f" | runner {'on' if held(RUNS / 'runner.lock') else 'off'}" + (" | STOP is set: delete runs/STOP to go on" if STOP.exists() else "")
     lines = []
@@ -372,6 +378,8 @@ def status(rows: int = 12) -> str:
                 if state == "failed":
                     last = log_digest(JOBS / name / f"a{len(tries[name])}.log", 4, agent=bool(job.get("task")))
                     text = f"{tries[name][-1].get('why', 'lost')} after {len(tries[name])} tries{': ' + last[-1][:140] if last else ''}"
+                    patch = f"runs/jobs/{name}/a{len(tries[name])}.patch"
+                    text += f"; {tries[name][-1]['agent']}, diff in {patch}" if (ROOT / patch).exists() and (ROOT / patch).stat().st_size else ""
                 elif state == "running":
                     spot = placed[name]
                     text = f"{(time.time() - tries[name][-1]['start']) / 3600:.1f}h of {job['hours']}h"
@@ -393,13 +401,15 @@ def status(rows: int = 12) -> str:
             merged.append(row)
     lines = [f"{s:8}{n}{f' and {k - 1} more of {g}' if k > 1 else ''}  {t}".rstrip() for s, n, k, g, t in merged]
     hints = [h for names in groups.values() if (h := devices.hint([jobs[n] for n in names], tries, gpus)) and any(now[n] == "waiting" for n in names)]
-    return "\n".join([head, *lines[:rows], *([f"+{len(lines) - rows} more"] if len(lines) > rows else []), *(f"hint: {h}" for h in hints[:2])])
+    return "\n".join([head, *lines[:most], *([f"+{len(lines) - most} more"] if len(lines) > most else []), *(f"hint: {h}" for h in hints[:2])])
 
 
 def results(key: str, top: int, high: bool) -> str:
-    path = RUNS / "manifest.jsonl"
-    rows = [{**r, "run_id": m["run_id"]} for m in map(json.loads, path.read_text(encoding="utf-8").splitlines()) for r in m.get("results", [])]
-    found = sorted((r for r in rows if isinstance(r.get(key), (int, float)) and r[key] == r[key]), key=lambda r: r[key], reverse=high)
+    every = [{**r, "run_id": m["run_id"]} for m in rows(MANIFEST) for r in m.get("results", [])]
+    found = sorted((r for r in every if isinstance(r.get(key), (int, float)) and r[key] == r[key]), key=lambda r: r[key], reverse=high)
+    if not found:
+        seen = sorted({k for r in every for k, v in r.items() if isinstance(v, (int, float))})
+        return f"no finished run reported '{key}'; " + (f"reported: {', '.join(seen)}" if seen else "a job reports by writing JSON such as {\"loss\": 0.1} to result.json in its JOB_DIR")
     out = [f"{r['run_id']}  " + "  ".join(f"{k}={v:.6g}" if isinstance(v, float) else f"{k}={v}" for k, v in r.items() if k != "run_id")[:200]
            for r in found[:top]]
     return "\n".join([f"{len(found)} results by {key}; the best of many is partly luck, so rerun the top ones with new seeds", *out])
@@ -407,9 +417,9 @@ def results(key: str, top: int, high: bool) -> str:
 
 def team() -> str:
     """What each agent delivered and cost, so the cheapest one that does the job can be chosen per lane."""
-    jobs, path, total = load_jobs(), RUNS / "manifest.jsonl", {}
-    for row in map(json.loads, path.read_text(encoding="utf-8").splitlines()):
-        if row.get("agent"):
+    jobs, total = load_jobs(), {}
+    for row in rows(MANIFEST):
+        if row.get("agent") and "outage" not in row:
             job = jobs.get(row["run_id"].rsplit("/", 1)[0], {})
             key = row["agent"], "plan" if job.get("plans") else job.get("lane", "?")
             t = total.setdefault(key, {"runs": 0, "ok": 0, "s": 0.0, "in": 0, "out": 0, "usd": 0.0})

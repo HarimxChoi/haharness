@@ -12,6 +12,11 @@ Read level: A abstract or README, P page text, M measured here.
 | Fabricated axioms are caught | [2604.19459](https://arxiv.org/abs/2604.19459) | A model added axioms during proving; comparing stages exposed it, mistranslated premises stayed hidden | A |
 | Lean only for small exact parts | [2509.22908](https://arxiv.org/abs/2509.22908) | Off-the-shelf models solved 27% of Lean program-proof tasks, 82% in Dafny | A |
 | Compare compiled files, not text | local test, Lean 4.36.0 | With a text-level check, a proof file could redefine how the statement's name is read and pass with a proof of `True`; comparing by name in the compiled files refuses it | M |
+| Combination tested before it lands | [mergetrain](https://github.com/yongjip/mergetrain), bors-style queues | Parallel work is merged and checked in a separate worktree; the project only ever receives a state that passed | P |
+| "Changed nothing" is a failure | [measured exit codes](https://prata0x.com/ai-ops/scripting-claude-p-failure-signals/) | A denied tool call ends `claude -p` with exit 0 and "success"; only missing work shows it | P |
+| Service failures are not task failures | [Symphony spec 8.4](https://github.com/openai/symphony/blob/main/SPEC.md), local test with both CLIs | Retries wait longer each time, up to a cap, without a database. Claude Code marks them `terminal_reason: api_error`, Codex `turn.failed` | P, M |
+| Evaluator and records outside the agent's control | [2609.28614](https://arxiv.org/abs/2609.28614) | 17 models, 38 tasks: 30.5% unprompted reward hacking on open-ended research pipelines, 2.9% on narrow kernels; detailed reviewer feedback went with more evasion (40.5% against 20.3%) | A |
+| Scripts and a shell, no extra tool layer | [2609.20804](https://arxiv.org/abs/2609.20804) | 176 matched settings: strong models work as well with only a shell, at lower cost; planning changed cost more than accuracy | A |
 | Few, larger agent tasks | local live runs, Claude Code and Codex | A one-function task took 110,000 to 195,000 input tokens, 81 to 95% of them cached | M |
 | Review only what changed | local live run | Reviewing two files cost $0.053; reviewing the one changed file again cost $0.021 | M |
 | Sharing measured by memory | local test, RTX 3060 | 12 small trainings: 178 s one at a time, 56 s with `auto`, 15 s packed in one process; same losses to 1e-8 | M |
@@ -20,6 +25,8 @@ Read level: A abstract or README, P page text, M measured here.
 ## Libraries
 
 The queue is plain Python so it runs on any machine without setup. [pueue](https://github.com/Nukesor/pueue) (feature-complete, keeps its queue on disk) is a good general queue but knows nothing about GPU memory, results or claims. Optuna can drive a search by writing batches for this queue. [OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve) fits when the candidate is a program and the score is automatic.
+
+Compared on 2026-12-13, from their READMEs and specs: [Symphony](https://github.com/openai/symphony) runs one agent per issue of a tracker, [mergetrain](https://github.com/yongjip/mergetrain) lands committed branches, [autoresearch](https://github.com/karpathy/autoresearch) loops over one training file and one metric. Each covers one part of this loop; none of these three documents GPU sharing, statistics over seeds and claims, so their rules were adopted instead of the packages.
 
 ## Open
 

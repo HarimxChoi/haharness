@@ -4,6 +4,8 @@ import re
 import sys
 from pathlib import Path
 
+from common import rows
+
 ROOT = Path(__file__).resolve().parent.parent
 CORE = ("eval", "harness", "runs", "claims.json", "harness.json", "formal/Spec.lean", "tools/eval_gate.py")
 STATUS = ("open", "supported", "unsupported", "unknown")
@@ -71,9 +73,6 @@ def check_problems(config: dict) -> list[str]:
     ids = [c.get("id") for c in checks]
     if len(set(ids)) != len(ids) or not all(re.fullmatch(r"[\w-]+", str(i)) for i in ids):
         out.append("checks: give every check its own id (letters, digits, - and _)")
-    stages = [c.get("stage", 0) for c in checks]
-    if stages != sorted(stages):
-        out.append("checks: list them by stage, cheapest first; checks with the same stage run side by side")
     for check in checks:
         if bool(check.get("run")) == bool(check.get("ask")):
             out.append(f"check {check.get('id')}: give either run (a command) or ask (a question for a reviewer)")
@@ -129,6 +128,8 @@ def problems(config: dict, claims: list[dict] | None = None, runs: list[dict] | 
             out.append(f"share: '{share}' must be a plain path inside the project")
         elif any(overlap(path, p) for p in closed):
             out.append(f"share: '{share}' is protected, and agents can write to shared folders")
+    if not all(str(p).strip() for p in config.get("plan_runs", [])):
+        out.append("plan_runs: list the starts of commands a plan may use, for example python train.py")
     out += [f"agents.{k}: give the command that reads a prompt on stdin" for k, v in config.get("agents", {}).items() if not v]
     reviewers = set(config.get("reviewers", {})) & {lane.get("id") for lane in config.get("lanes") or []}
     out += [f"reviewers.{name}: a lane cannot review its own work" for name in sorted(reviewers)]
@@ -137,10 +138,10 @@ def problems(config: dict, claims: list[dict] | None = None, runs: list[dict] | 
 
 
 def main() -> int:
-    claims, runs = ROOT / "claims.json", ROOT / "runs" / "manifest.jsonl"
+    claims = ROOT / "claims.json"
     found = problems(json.loads((ROOT / "harness.json").read_text(encoding="utf-8")),
                      json.loads(claims.read_text(encoding="utf-8"))["claims"] if claims.exists() else [],
-                     [json.loads(r) for r in runs.read_text(encoding="utf-8").splitlines() if r.strip()] if runs.exists() else [])
+                     rows(ROOT / "runs" / "manifest.jsonl"))
     print("\n".join(f"- {p}" for p in found) or "harness ok")
     return 1 if found else 0
 

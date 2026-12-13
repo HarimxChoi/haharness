@@ -1,14 +1,17 @@
 """Sanitizer patterns and the research scaffold with its held-out gate."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import check_sanitized  # noqa: E402
+import new_project  # noqa: E402
 
 
 class SanitizerTests(unittest.TestCase):
@@ -66,6 +69,71 @@ class ScaffoldTests(unittest.TestCase):
             self.assertEqual(json.loads(log[0])["arm"], "A")
             (target / "eval" / "scorer.py").write_text("x = 1\n", encoding="utf-8")
             self.assertEqual(subprocess.run(gate + ["--check-hashes"], capture_output=True).returncode, 1)
+
+    def test_held_out_budget_cannot_be_spelled_away(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.scaffold(tmp, "research")
+            (target / "docs" / "prereg" / "01.md").write_text("- Held-out evaluations allowed per arm: 1\n", encoding="utf-8")
+            (Path(tmp) / "other.md").write_text("- Held-out evaluations allowed per arm: 9\n", encoding="utf-8")
+            gate = [sys.executable, "-B", "tools/eval_gate.py"]
+            subprocess.run([*gate, "--write-hashes"], capture_output=True, cwd=target, check=True)
+
+            def score(prereg: str, arm: str) -> subprocess.CompletedProcess:
+                return subprocess.run([*gate, "--prereg", prereg, "--arm", arm, "--", sys.executable, "-c", "print(1)"], capture_output=True, text=True,
+                                      cwd=target, env={**os.environ, "JOB_ID": "final-a"})
+            self.assertEqual(score("docs/prereg/01.md", "A").returncode, 0)
+            for prereg, arm in (("./docs/prereg/01.md", "A"), (str(target / "docs" / "prereg" / "01.md"), "A"), ("docs/../docs/prereg/01.md", "A"), ("docs/prereg/01.md", " A ")):
+                self.assertIn("already used its 1 test", score(prereg, arm).stderr, (prereg, arm))
+            for prereg in ("docs/prereg/none.md", "../other.md"):
+                self.assertIn("not found in this project", score(prereg, "B").stderr)
+            killed = subprocess.Popen([*gate, "--prereg", "docs/prereg/01.md", "--arm", "C", "--", sys.executable, "-uc", "print(1); import time; time.sleep(9)"],
+                                      cwd=target, stdout=subprocess.PIPE)
+            killed.stdout.readline()
+            killed.kill()
+            killed.communicate()
+            self.assertIn("already used its 1 test", score("docs/prereg/01.md", "C").stderr)  # a score that was seen counts
+            log = [json.loads(line) for line in (target / "runs" / "heldout-log.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(r["arm"], r["event"], r["job"]) for r in log], [("A", "start", "final-a"), ("A", "end", "final-a"), ("C", "start", None)])
+
+    def scaffold(self, tmp: str, profile: str, *flags: str) -> Path:
+        target = Path(tmp) / "proj"
+        subprocess.run([sys.executable, "-B", str(REPO / "tools" / "new_project.py"), "--profile", profile, *flags, str(target)], check=True, capture_output=True)
+        return target
+
+    def test_installed_agents_are_filled_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "harness.json"
+            for installed, names in (((), []), (("codex",), ["default"]), (("claude", "codex"), ["default", "codex"])):
+                config.write_text((REPO / "templates" / "project" / "research" / "harness.json").read_text(encoding="utf-8"), encoding="utf-8")
+                with mock.patch("shutil.which", side_effect=lambda name: name in installed or None):
+                    self.assertEqual(new_project.add_agents(config), list(installed))
+                data = json.loads(config.read_text(encoding="utf-8"))
+                self.assertEqual((list(data["agents"]), list(data["reviewers"])), (names, ["reviewer"] * bool(installed)))
+
+    def test_update_replaces_only_the_scripts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.scaffold(tmp, "tool")
+            update = [sys.executable, "-B", str(REPO / "tools" / "new_project.py"), "--update", str(target)]
+            self.assertEqual(subprocess.run(update, capture_output=True, text=True).stdout, "already up to date\n")
+            for rel in ("harness/verify.py", "harness.json"):
+                (target / rel).write_text("old", encoding="utf-8")
+            (target / "harness" / "sweep.py").unlink()
+            out = subprocess.run(update, capture_output=True, text=True).stdout
+            self.assertIn("updated 2: harness/sweep.py, harness/verify.py", out)
+            self.assertEqual(((target / "harness.json").read_text(), (target / "tools").exists()), ("old", False))
+            self.assertEqual([p.read_text() for p in (target / "runs" / "old-harness").rglob("*.py")], ["old"])
+            self.assertIn("no harness/ yet", subprocess.run([*update[:-1], tmp], capture_output=True, text=True).stderr)
+
+    def test_update_waits_for_the_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.scaffold(tmp, "tool")
+            held = subprocess.Popen([sys.executable, "-B", "-c", "import sys,time;sys.path.insert(0,'harness');import common as c;x=c.hold(c.RUNS/'runner.lock');print(1,flush=True);time.sleep(30)"],
+                                    cwd=target, stdout=subprocess.PIPE)
+            held.stdout.readline()
+            out = subprocess.run([sys.executable, "-B", str(REPO / "tools" / "new_project.py"), "--update", str(target)], capture_output=True, text=True).stdout
+            held.kill()
+            held.communicate()
+            self.assertIn("the queue is running", out)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ python install.py               # install for every agent found on this machine
 | --- | --- | --- |
 | Shared instructions (`core/instructions.md` + your `~/.haharness/local.md`) | managed block in `~/.claude/CLAUDE.md` | managed block in `~/.codex/AGENTS.md` |
 | Guard hooks (attribution, irreversible actions) | `~/.claude/settings.json` hooks | `~/.codex/hooks.json` |
-| Loop detector, unfinished-todo gate | settings hooks | loop detector in `hooks.json` |
+| Loop detector, unfinished-todo gate, optional evidence gate | settings hooks | loop detector in `hooks.json` |
 | Subagents | `Explore` on Sonnet, `verifier-runner` on Haiku, `research-verifier` | `verifier-runner`, `research-verifier` TOML agents |
 | Skills (`sota-research`, `auto-loop`, `commit-style`, `recover-mode`, `prevent-mode`, `gepa-reflection`, `live-swe-reflection`) | `~/.claude/skills/` | `~/.agents/skills/` |
 | Execution rules | permission deny list | `~/.codex/rules/haharness.rules` |
@@ -42,7 +42,7 @@ Everything personal stays outside the repository in `~/.haharness/`:
 
 ## Guards
 
-The guard hooks enforce only what must never depend on a prompt: no AI attribution in commits, branches or PRs, and no irreversible deletion, sync-with-delete, history rewrite or disk formatting unless an approval record names the exact path:
+The guard hooks enforce only what must never depend on a prompt: no AI attribution in commits, branches or PRs, and no irreversible deletion, sync-with-delete, history rewrite or disk formatting unless an approval record names the exact path. A delete command may name only approved paths; text that merely mentions such a command, as in a commit message or a search, passes:
 
 ```json
 {"status": "approved", "exact_paths": ["remote:bucket/tmp-run-42"], "expires_utc": "2030-01-01T00:00:00Z", "note": "approved in chat"}
@@ -56,16 +56,16 @@ Research candidates are never blocked by hooks; instructions forbid assistant-in
 python ~/.haharness/tools/new_project.py --profile research my-project
 ```
 
-Profiles: `research`, `ml`, `tool`, `readonly`. The research profile adds a target card, preregistration template, decision log, status-only claim list, run manifest, evaluator directory and `tools/eval_gate.py`, a logged entry point that refuses held-out scoring when evaluator hashes changed, the preregistration is not committed, or an arm used its test budget. The `sota-research` skill walks through the stages: target card, reproduced baseline, hardened evaluator, proxy search on search data, one-shot selection, locked test, verified paper with generated numbers and citations.
+Profiles: `research`, `ml`, `tool`, `readonly`. The research profile adds a target card, preregistration template, decision log, status-only claim list, run manifest, evaluator directory and `tools/eval_gate.py`, a logged entry point that refuses held-out scoring when evaluator hashes changed, the preregistration is not committed, or an arm used its test budget, and that logs each evaluation before its score can be seen. The `sota-research` skill walks through the stages: target card, reproduced baseline, hardened evaluator, proxy search on search data, one-shot selection, locked test, verified paper with generated numbers and citations.
 
 ## Autonomous research and production work
 
-The `research`, `ml` and `tool` profiles add `harness/`, a small engine of standard-library scripts, and `harness.json`, the part each project fills in: lanes, limits, GPUs and checks. Run the same command on an existing project to add them; nothing is overwritten.
+The `research`, `ml` and `tool` profiles add `harness/`, a small engine of standard-library scripts, and `harness.json`, the part each project fills in: lanes, limits, GPUs and checks. Run the same command on an existing project to add them; nothing is overwritten, and the commands of installed agents are filled in. `new_project.py --update my-project` later replaces only the scripts.
 
 | Script | Job |
 | --- | --- |
-| `run_queue.py` | Runs experiments and agent tasks unattended: retries, time limits, resume after a crash, sweeps, whole or shared GPUs, packed runs, CPU cores |
-| `agents.py` | Gives each agent task its own copy of the project and merges only work that passes; per-lane agents, stronger agent after a failure, best of several attempts, planning tasks |
+| `run_queue.py` | Runs experiments and agent tasks unattended: retries, time limits, waiting out rate limits, resume after a crash, sweeps, whole or shared GPUs, packed runs, CPU cores |
+| `agents.py` | Gives each agent task its own copy of the project and merges only work that passes; per-lane agents, stronger agent after a failure, best of several attempts, planning tasks limited to commands you list |
 | `verify.py` | Runs checks in stages, side by side within a stage; skips unchanged ones; prints a few lines; calls a reviewer only after the scripts pass and only for changed files |
 | `compare.py` | Recomputes "A beats B" claims from run records with several tests, corrected for the number of arms tried (needs NumPy and SciPy) |
 | `lean_check.py` | Checks claims proved in Lean 4 against a locked statement and lists hidden assumptions (`--lean` adds the package; needs Lean) |
