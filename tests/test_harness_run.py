@@ -506,7 +506,8 @@ class TeamTests(Base):
         rows = [{"run": text} for text in cases] + [{"run": "python work.py 2", "done_when": "echo 1"}, {"run": "python work.py {a}", "sweep": {"a": ["1; echo 2"]}}]
         p.add(*[{"id": f"p{i}", "task": f"PLAN j{i} {json.dumps(row)}", "plans": True, "retries": 0} for i, row in enumerate(rows)])
         p.run()
-        self.assertEqual([r["ok"] for r in sorted((r for r in p.manifest() if r["run_id"][0] == "p"), key=lambda r: r["run_id"])], [*cases.values(), False, False])
+        plans = sorted((r for r in p.manifest() if r["run_id"][0] == "p"), key=lambda r: r["run_id"])
+        self.assertEqual([r["ok"] for r in plans], [*cases.values(), False, False], [(r["run_id"], r["why"]) for r in plans])
         config = json.loads((p.root / "harness.json").read_text(encoding="utf-8"))
         del config["plan_runs"]
         p.save("harness.json", config)
