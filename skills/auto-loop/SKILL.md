@@ -30,9 +30,10 @@ Create `runs/STOP` to stop after the running jobs. After a reboot run `run` agai
 | Many tiny models of one shape | `"pack": 16` and `{configs}` in `run` | One process trains all of them, for example with `torch.func.vmap` |
 | Model larger than one GPU | `"gpus": 2` | Has both alone; start it with your launcher |
 | CPU work | `"cpus": 4` | Counts cores, caps math threads, hides GPUs |
+| CPU work that must never see a GPU | `"cpu_only": true` | Always `CUDA_VISIBLE_DEVICES=-1`; refused together with `gpus`. Without `resources.gpus` in `harness.json`, other jobs inherit the parent's GPU view: an outside scheduler decides |
 | License, port, API quota | `"uses": {"license": 1}` | Limited by `resources.slots` |
 
-A job that runs out of GPU memory while sharing is retried alone. Never compare timings from shared runs. Jobs write `result.json` (one object, or one per packed config) to `$JOB_DIR`.
+A job that runs out of GPU memory while sharing is retried alone. Never compare timings from shared runs. Jobs write `result.json` (one object, or one per packed config) to `$JOB_DIR`. `"expects": {"metric": "loss", "rows": 3, "denominator": "tokens"}` (`rows` and `denominator` optional, `metric` may be a list; a sweep passes it to its jobs) fails an attempt that exits 0 but leaves no result, no rows, a missing or non-finite metric, another row count, or a zero denominator, and the attempt's `why` names which.
 
 ```json
 {"id": "lr", "run": "python train.py --lr {lr} --seed {seed}", "hours": 2, "gpus": 1, "gpu_gb": "auto", "sweep": {"lr": {"log": [1e-5, 1e-2]}, "seed": [0, 1, 2, 3, 4, 5]}, "samples": 16, "sampler": "sobol"}
@@ -72,7 +73,7 @@ Limits of this design: copies and lanes catch mistakes, they are not a sandbox. 
 | Claim | Field in `claims.json` | Checked by |
 | --- | --- | --- |
 | It ran and gave this number | `run_ids` | Run exists and finished |
-| A beats B | `compare` (metric, better, arm, baseline, winner, pair) | `harness/compare.py`: sign-flip test, t-test and bootstrap over paired seeds, each corrected for every arm tried, and no single seed decides |
+| A beats B | `compare` (metric, better, arm, baseline, winner, pair) | `harness/compare.py`: sign-flip test, t-test and bootstrap over paired seeds, each corrected for every arm tried, and no single seed decides. `"repeats": "mean"`, `"first"` or `"last"` says what to do with several runs of one arm and pair (unset: averaged, but noted and the claim is not confirmed); `"primary": [arms]` compares each preregistered arm on its own pairs with the correction among them only, next to the all-arm view |
 | The software does X | `check` | The named check passes |
 | It holds for all inputs | `theorem` | `harness/lean_check.py` |
 

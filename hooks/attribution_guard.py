@@ -12,14 +12,14 @@ VENDOR = r"(\bclaude[-/]|claude-code|anthropic|\bcodex[-/]|\bopenai\b)"
 CHECKS = [
     (rf"\bgit\s+commit\b.*{TRAILER}", "AI attribution in a commit message"),
     (rf"\bgh\s+pr\s+(create|edit)\b.*{TRAILER}", "AI attribution in a PR command"),
-    (rf"\bgit\s+(checkout\s+-b|switch\s+-c|branch\s+(?!-[dD])\S*|worktree\s+add)\b.*{VENDOR}", "a vendor or tool name in a branch name"),
+    (rf"\bgit\s+(checkout\s+-b|switch\s+-c|branch\s+(?!-[dD])\S*|worktree\s+add)\b[^;|&]*{VENDOR}", "a vendor or tool name in a branch name"),
 ]
 
 
 def main() -> int:
     if os.environ.get("HOOK_PROFILE") == "minimal":
         return 0
-    cmd = command_of(read_input()).replace("\n", " ")
+    cmd = command_of(read_input()).replace("\n", " ; ")
     for pattern, what in CHECKS:
         if re.search(pattern, cmd, re.I):
             return block(f"Blocked: {what}. Commits use '<category>: <noun phrase>' without AI trailers; "

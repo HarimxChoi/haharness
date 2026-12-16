@@ -7,6 +7,8 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,6 +72,31 @@ def record(row: dict) -> None:
         f.write(json.dumps(row) + "\n")
 
 
+@contextmanager
+def locked() -> Iterator[None]:
+    """Exclusive lock beside the log, held from the budget check to the start record so concurrent calls cannot share one slot."""
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.with_suffix(".lock").open("a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+            while True:  # LK_LOCK gives up after ten seconds; wait on
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--write-hashes", action="store_true")
@@ -92,17 +119,18 @@ def main() -> int:
         ap.error("--prereg, --arm and a command after -- are required")
     path, arm = a.prereg.resolve(), a.arm.strip()  # one spelling, so the same file or arm cannot get a second budget
     key = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else f"{a.prereg.name} (outside the project)"
-    missing = prereg_problems(key)
-    problems += missing
-    if not missing and a.split == "test" and used(key, arm, a.split) >= allowed(path):
-        problems.append(f"arm '{arm}' already used its {allowed(path)} test evaluation(s) under {key}")
-    if problems:
-        print("refused:\n- " + "\n- ".join(problems), file=sys.stderr)
-        return 2
-    t0 = time.time()
-    run = {"ts": int(t0), "prereg": key, "arm": arm, "split": a.split, "job": os.environ.get("JOB_ID")}
-    record({**run, "event": "start", "cmd": cmd, "git_head": git("rev-parse", "HEAD").stdout.strip() or None,  # before any score can be seen
-            "eval_digest": hashlib.sha256(json.dumps(eval_files(), sort_keys=True).encode()).hexdigest()})
+    with locked():
+        missing = prereg_problems(key)
+        problems += missing
+        if not missing and a.split == "test" and used(key, arm, a.split) >= allowed(path):
+            problems.append(f"arm '{arm}' already used its {allowed(path)} test evaluation(s) under {key}")
+        if problems:
+            print("refused:\n- " + "\n- ".join(problems), file=sys.stderr)
+            return 2
+        t0 = time.time()
+        run = {"ts": int(t0), "prereg": key, "arm": arm, "split": a.split, "job": os.environ.get("JOB_ID")}
+        record({**run, "event": "start", "cmd": cmd, "git_head": git("rev-parse", "HEAD").stdout.strip() or None,  # before any score can be seen
+                "eval_digest": hashlib.sha256(json.dumps(eval_files(), sort_keys=True).encode()).hexdigest()})
     rc = subprocess.run(cmd).returncode
     record({**run, "event": "end", "exit": rc, "seconds": round(time.time() - t0, 1)})
     return rc

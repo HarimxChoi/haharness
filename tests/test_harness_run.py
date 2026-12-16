@@ -97,6 +97,64 @@ class QueueTests(Base):
         p.run()
         self.assertEqual(len(p.manifest()), 3)
 
+    def test_result_check_names_what_is_wrong(self) -> None:
+        p = Project(self.folder(), limits={"parallel": 8})
+
+        def job(name: str, payload: str | None, **more: object) -> dict:
+            write = f"json.dump({payload},open(os.environ['JOB_DIR']+'/result.json','w'))" if payload else "pass"
+            return {"id": name, "run": f"{PY} -c \"import os,json;{write}\"", "retries": 0, "again": True, **more}
+        loss = {"metric": "loss"}
+        code, out = p.add(
+            job("nofile", None, expects=loss), job("plain", None), job("empty", "[]", expects=loss), job("nan", "{'loss':float('nan')}", expects=loss),
+            job("nometric", "{'acc':1}", expects=loss), job("onlyone", "{'loss':1,'acc':float('inf')}", expects={"metric": ["loss", "acc"]}),
+            job("rows", "{'loss':1}", expects={**loss, "rows": 3}), job("zero", "{'loss':1,'tokens':0}", expects={**loss, "denominator": "tokens"}),
+            job("nodenom", "{'loss':1}", expects={**loss, "denominator": "tokens"}),
+            job("fine", "[{'loss':1,'tokens':5},{'loss':2,'tokens':6}]", expects={"metric": ["loss"], "rows": 2, "denominator": "tokens"}),
+            {"id": "sw", "run": f"{PY} -c \"import os,json;json.dump({{'loss':{{seed}}}},open(os.environ['JOB_DIR']+'/result.json','w'))\"",
+             "retries": 0, "sweep": {"seed": [0, 1]}, "expects": {**loss, "rows": 1}})
+        self.assertEqual(code, 0, out)
+        p.run()
+        by = {r["run_id"]: r for r in p.manifest()}
+        for name, why in (("nofile", "result.json is missing"), ("empty", "has no rows"), ("nan", "row 0 has no finite loss"), ("nometric", "row 0 has no finite loss"),
+                          ("onlyone", "row 0 has no finite acc"), ("rows", "1 rows, expected 3"), ("zero", "tokens of 0"), ("nodenom", "tokens missing")):
+            with self.subTest(name):
+                row = by[f"{name}/a1"]
+                self.assertEqual((row["ok"], row["exit"], row["results"]), (False, 0, []))
+                self.assertIn("result check failed", row["why"])
+                self.assertIn(why, row["why"])
+        for name in ("plain", "fine", "sw-1", "sw-2"):
+            self.assertTrue(by[f"{name}/a1"]["ok"], name)
+        self.assertEqual(len(by["fine/a1"]["results"]), 2)
+
+    def test_expects_shape_is_checked_when_adding(self) -> None:
+        p = Project(self.folder())
+        for bad in ({}, {"rows": 2}, {"metric": 3}, {"metric": []}, {"metric": "x", "rows": 0}, {"metric": "x", "rows": "2"}, {"metric": "x", "denominator": 1},
+                    {"metric": "x", "more": 1}, "loss"):
+            with self.subTest(bad):
+                code, out = p.add({"id": "j", "run": "echo 1", "expects": bad})
+                self.assertEqual(code, 1, out)
+                self.assertIn("expects", out)
+        self.assertEqual(p.add({"id": "ok1", "run": "echo 1", "expects": {"metric": ["a", "b"], "rows": 2, "denominator": "n"}})[0], 0)
+        self.assertIn("job needs run", p.add({"id": "t", "task": "x", "lane": "builder", "expects": {"metric": "x"}})[1])
+
+    def test_cpu_only_jobs_see_no_gpu_even_when_the_parent_does(self) -> None:
+        p = Project(self.folder(), limits={"parallel": 4})
+        p.env["CUDA_VISIBLE_DEVICES"] = "0,1"
+        show = f"{PY} -c \"import os,json;json.dump({{'cuda':os.environ.get('CUDA_VISIBLE_DEVICES')}},open(os.environ['JOB_DIR']+'/result.json','w'))\""
+        self.assertEqual(p.add({"id": "plain", "run": show}, {"id": "cpu", "run": show, "cpu_only": True, "again": True})[0], 0)
+        p.run()
+        seen = {r["run_id"]: r["results"][0]["cuda"] for r in p.manifest()}
+        self.assertEqual(seen, {"plain/a1": "0,1", "cpu/a1": "-1"})
+
+    def test_cpu_only_refuses_gpus(self) -> None:
+        p = Project(self.folder(), resources={"gpus": [0]})
+        for more in ({"gpus": 1}, {"gpus": 1, "gpu_gb": 4}, {"gpu_gb": 4}):
+            code, out = p.add({"id": "j", "run": "echo 1", "cpu_only": True, **more})
+            self.assertEqual(code, 1, out)
+            self.assertIn("cpu_only cannot be combined", out)
+        self.assertIn("true or false", p.add({"id": "k", "run": "echo 1", "cpu_only": "yes"})[1])
+        self.assertEqual(p.add({"id": "l", "run": "echo 1", "cpu_only": True})[0], 0)
+
     def test_bad_rows_are_refused_together(self) -> None:
         p = Project(self.folder())
         cases = {"needs hours": {"hours": 0}, "unknown job": {"needs": ["x"]}, "either run": {"task": "t"}, "asks for 1 GPUs": {"gpus": 1},
@@ -352,6 +410,33 @@ class TeamTests(Base):
         self.assertIn("b  passes alone but fails together with newer changes in src/a.py", p.run())
         self.assertEqual(((p.root / "src" / "a.py").read_text(), (p.root / "src" / "b.py").exists(), self.copies(p)), ("a", False, []))
 
+    def test_links_made_by_a_package_manager_go_without_their_targets(self) -> None:
+        kept = self.folder()
+        (kept / "keep.txt").write_text("keep", encoding="utf-8")
+        source = ("os.makedirs('node_modules/a'); target='node_modules/a/link'\n"
+                  "if os.name=='nt':\n    import _winapi; _winapi.CreateJunction(KEPT, target)\nelse: os.symlink(KEPT, target)\n"
+                  "open('node_modules/a/locked','w').close(); os.chmod('node_modules/a/locked', 0o444); open('src/n.py','w').close()\n").replace("KEPT", repr(str(kept)))
+        p = self.project(source)
+        p.add({"id": "j", "task": "t", "lane": "builder", "retries": 0})
+        self.assertIn("1 done", p.run())
+        self.assertEqual((self.copies(p), (kept / "keep.txt").exists()), ([], True))
+
+    def test_copies_have_the_same_bytes_as_the_project(self) -> None:
+        p = self.project("pathlib.Path('src/crlf.py').write_bytes(b'a = 2\\r\\nb = 1\\r\\n'); pathlib.Path('src/lf.py').write_bytes(b'a = 2\\nb = 1\\n')\n")
+        texts = {"crlf.py": b"a = 1\r\nb = 1\r\n", "lf.py": b"a = 1\nb = 1\n", "mixed.py": b"a = 1\r\nb = 1\n", "kept.py": b"c = 1\n"}
+        for name, text in texts.items():
+            (p.root / "src" / name).write_bytes(text)
+        (p.root / "same.py").write_text("import os,pathlib\nfor n in ('mixed.py','kept.py'):\n"
+                                        "    assert pathlib.Path('src',n).read_bytes()==pathlib.Path(os.environ['PROJECT_ROOT'],'src',n).read_bytes(), n\n", encoding="utf-8")
+        for setting in ("true", "false", "input"):
+            subprocess.run(["git", "-C", str(p.root), "config", "core.autocrlf", setting], check=True)
+            for name in ("crlf.py", "lf.py"):
+                (p.root / "src" / name).write_bytes(texts[name])
+            p.add({"id": f"j-{setting}", "task": "t", "lane": "builder", "done_when": "python same.py", "retries": 0})
+            self.assertNotIn("failed", p.run())
+            self.assertEqual([(p.root / "src" / n).read_bytes() for n in texts],
+                             [b"a = 2\r\nb = 1\r\n", b"a = 2\nb = 1\n", texts["mixed.py"], texts["kept.py"]], setting)
+
     def test_an_agent_that_only_talks_has_not_finished(self) -> None:
         p = self.project("print('The Write tool is awaiting your permission')\n")
         p.add({"id": "j", "task": "t", "lane": "builder", "retries": 0}, {"id": "own", "task": "t", "lane": "builder", "done_when": "python -c 0", "retries": 0})
@@ -421,7 +506,8 @@ class TeamTests(Base):
         rows = [{"run": text} for text in cases] + [{"run": "python work.py 2", "done_when": "echo 1"}, {"run": "python work.py {a}", "sweep": {"a": ["1; echo 2"]}}]
         p.add(*[{"id": f"p{i}", "task": f"PLAN j{i} {json.dumps(row)}", "plans": True, "retries": 0} for i, row in enumerate(rows)])
         p.run()
-        self.assertEqual([r["ok"] for r in sorted((r for r in p.manifest() if r["run_id"][0] == "p"), key=lambda r: r["run_id"])], [*cases.values(), False, False])
+        plans = sorted((r for r in p.manifest() if r["run_id"][0] == "p"), key=lambda r: r["run_id"])
+        self.assertEqual([r["ok"] for r in plans], [*cases.values(), False, False], [(r["run_id"], r["why"]) for r in plans])
         config = json.loads((p.root / "harness.json").read_text(encoding="utf-8"))
         del config["plan_runs"]
         p.save("harness.json", config)
@@ -570,6 +656,11 @@ class SweepTests(unittest.TestCase):
                 self.assertIn(expected, " ".join(sweep.problems({"id": "s", "run": "{a}", **edit})))
 
 
+    def test_expects_travels_with_a_sweep(self) -> None:
+        row = {"id": "s", "run": "t {seed}", "sweep": {"seed": [0, 1]}, "expects": {"metric": "loss"}}
+        self.assertEqual([j["expects"] for j in sweep.expand(row)], [{"metric": "loss"}] * 2)
+
+
 class PlacementTests(unittest.TestCase):
     GPUS = {0: {"total": 24.0, "used": 0.5, "load": 0}, 1: {"total": 24.0, "used": 0.5, "load": 0}}
 
@@ -644,6 +735,12 @@ class PlacementTests(unittest.TestCase):
         env = devices.environment({"cpus": 4}, {"gpus": [1], "gb": 6.0}, {})
         self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["OMP_NUM_THREADS"], env["JOB_GPU_GB"]), ("1", "4", "6.0"))
         self.assertEqual(devices.environment({}, {"gpus": [], "gb": None}, {"resources": {"gpus": [0]}}), {"CUDA_VISIBLE_DEVICES": "-1"})
+
+
+    def test_cpu_only_overrides_what_harness_declares(self) -> None:
+        for config in ({}, {"resources": {"gpus": [0]}}):
+            self.assertEqual(devices.environment({"cpu_only": True}, {"gpus": [], "gb": None}, config), {"CUDA_VISIBLE_DEVICES": "-1"})
+        self.assertEqual(devices.environment({}, {"gpus": [], "gb": None}, {}), {})  # undeclared: the parent or an outside scheduler decides
 
 
 class VerifyTests(Base):
@@ -904,6 +1001,78 @@ class CompareTests(Base):
         self.assertIn("all 4 checks agree", p("compare", "--metric", "loss", "--arm", "arm", "--baseline", "base")[1])
         p.save("claims.json", {"claims": [{"id": "c", "status": "supported", "compare": self.SPEC}]})
         self.assertEqual(p("compare", "--claims"), (0, "1 comparison claim(s) confirmed\n"))
+
+
+@unittest.skipUnless(HAS_SCIPY, "needs numpy and scipy")
+class CompareRepeatTests(unittest.TestCase):
+    SPEC = {"metric": "loss", "better": "high", "arm": "arm", "baseline": "A", "pair": ["seed"], "winner": "B"}
+
+    def grid(self, nan: tuple[str, int] | None = None, extra: list[dict] | None = None) -> list[dict]:
+        rows = [{"ok": True, "run_id": f"{a}-{s}", "start": 10.0 + s, "results": [{"arm": a, "seed": s, "loss": float("nan") if (a, s) == nan else 0.1 if a == "A" else 0.3}]}
+                for a in "ABCDE" for s in range(3)]
+        return rows + (extra or [])
+
+    def again(self, start: float) -> dict:
+        return {"ok": True, "run_id": "B-1-again", "start": start, "results": [{"arm": "B", "seed": 1, "loss": 0.9}]}
+
+    def gains(self, runs: list[dict], spec: dict, only: list | None = None) -> dict:
+        found = compare.analysis(compare.collect(runs, spec), spec, only)
+        return {a: [round(float(x), 6) for x in g] for a, g in found["gains"].items()}
+
+    def test_repeats_are_never_averaged_silently(self) -> None:
+        runs = self.grid(extra=[self.again(99.0)])
+        _, notes = compare.judge(runs, self.SPEC)
+        self.assertTrue(any("B, seed=1: 2 values (runs B-1, B-1-again)" in n and '"repeats"' in n for n in notes), notes)
+        found = "\n".join(compare.claim_problems([{"id": "c", "compare": self.SPEC}], runs))
+        self.assertIn("not confirmed", found)
+        self.assertIn("set \"repeats\"", found)
+        self.assertEqual(self.gains(runs, self.SPEC)["B"], [0.2, 0.5, 0.2])  # today's numbers, with the note
+
+    def test_repeats_choice(self) -> None:
+        runs = self.grid(extra=[self.again(99.0)])
+        for mode, middle in (("mean", 0.5), ("first", 0.2), ("last", 0.8)):
+            with self.subTest(mode):
+                spec = {**self.SPEC, "repeats": mode}
+                self.assertEqual(self.gains(runs, spec)["B"], [0.2, middle, 0.2])
+                self.assertFalse([n for n in compare.judge(runs, spec)[1] if "repeated" in n])
+                self.assertFalse([m for m in compare.judge(runs, spec)[0]["B"]["missing"] if "repeats" in m])
+        early = self.grid(extra=[self.again(1.0)])  # later in the file but earlier in time
+        self.assertEqual(self.gains(early, {**self.SPEC, "repeats": "first"})["B"], [0.2, 0.8, 0.2])
+        with self.assertRaises(ValueError):
+            compare.judge(runs, {**self.SPEC, "repeats": "median"})
+
+    def test_mean_equals_the_old_numbers(self) -> None:
+        import numpy as np
+        rng = np.random.default_rng(1)
+        runs = [{"ok": True, "results": [{"arm": a, "seed": s, "loss": float(rng.normal(g, 1))}]} for a, g in (("A", 0), ("B", 1), ("C", 0.5)) for s in range(8) for _ in range(2)]
+        spec = {**self.SPEC, "winner": "B"}
+        unset, mean = compare.judge(runs, spec)[0], compare.judge(runs, {**spec, "repeats": "mean"})[0]
+        for arm in ("B", "C"):
+            self.assertEqual({k: v for k, v in unset[arm].items() if k != "missing"}, {k: v for k, v in mean[arm].items() if k != "missing"})
+        self.assertEqual(mean["B"]["missing"], [x for x in unset["B"]["missing"] if "repeats" not in x])
+        self.assertTrue(any("repeats" in x for x in unset["B"]["missing"]))
+
+    def test_primary_arms_use_their_own_pairs(self) -> None:
+        runs = self.grid(nan=("E", 2))
+        spec = {**self.SPEC, "primary": ["B"]}
+        primary, notes = compare.judge(runs, spec)
+        self.assertEqual((notes[0], len(primary["B"]["pairs"]), primary["B"]["left"]), ("1 primary arms, 3 pairs", 3, []))
+        every, notes = compare.judge(runs, spec, "all")
+        self.assertEqual((notes[0], len(every["B"]["pairs"]), every["B"]["left"]), ("4 arms, 2 pairs", 2, ["seed=2 (E: non-finite metric)"]))
+        self.assertEqual(compare.judge(runs, {**spec, "winner": "C"})[1][0], "4 arms, 2 pairs")  # a claim about a non-primary arm uses every arm
+        self.assertIn("seed=2 (E: no finished run)", compare.judge([r for r in runs if r["run_id"] != "E-2"], spec, "all")[0]["B"]["left"][0])
+
+    def test_primary_correction_counts_primary_arms_only(self) -> None:
+        runs = self.grid(nan=("E", 2))
+        both = self.gains(runs, {**self.SPEC, "primary": ["B", "E"]}, ["B", "E"])
+        self.assertEqual((len(both["B"]), len(both["E"])), (3, 2))
+        one, two, many = (compare.judge(runs, {**self.SPEC, "primary": p, "winner": p[0]}, "primary")[0] for p in (["C"], ["C", "D"], ["B", "C", "D"]))
+        self.assertLessEqual(one["C"]["t"], two["C"]["t"])
+        self.assertLessEqual(two["C"]["t"], many["C"]["t"])
+        ragged = compare.judge(runs, {**self.SPEC, "primary": ["B", "E"]}, "primary")[0]
+        self.assertEqual((len(ragged["B"]["pairs"]), len(ragged["E"]["pairs"]), ragged["E"]["left"]), (3, 2, ["seed=2 (E: non-finite metric)"]))
+        with self.assertRaises(ValueError):
+            compare.judge(runs, {**self.SPEC, "primary": ["A"]})
 
 
 class ScaffoldLayerTests(Base):

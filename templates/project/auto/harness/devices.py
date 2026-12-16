@@ -137,9 +137,12 @@ def place(job: dict, placed: dict[str, dict], jobs: dict[str, dict], tries: dict
 
 
 def environment(job: dict, place: dict, config: dict) -> dict[str, str]:
-    """Show a job only its own GPUs and cores, so jobs side by side do not slow or crash each other."""
+    """Show a job only its own GPUs and cores, so jobs side by side do not slow or crash each other.
+    Without resources.gpus in harness.json, a job without GPUs inherits the parent's GPU view: an outside scheduler or the parent decides."""
     env = {name: str(job["cpus"]) for name in THREADS} if job.get("cpus") else {}
-    if place["gpus"]:
+    if job.get("cpu_only"):
+        env["CUDA_VISIBLE_DEVICES"] = "-1"
+    elif place["gpus"]:
         env |= {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": ",".join(map(str, place["gpus"])),
                 "JOB_GPU_GB": "" if place["gb"] is None else str(place["gb"])}
     elif config.get("resources", {}).get("gpus"):

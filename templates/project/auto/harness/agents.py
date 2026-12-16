@@ -5,8 +5,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Callable
 
@@ -15,6 +17,7 @@ from common import JOBS, ROOT, RUNS, hold, log_digest
 CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".lake", ".ipynb_checkpoints", "node_modules")
 WORK = ["--", ".", ":(exclude,glob)run[s]/**", *(f":(exclude,glob)**/{name}/**" for name in CACHES)]  # never work; git refuses a plain name that is also ignored
 BULK = 200 << 20
+SAME = ["-c", "core.autocrlf=input", "-c", "core.eol=lf", "-c", "core.safecrlf=false"]  # one rule for line ends, whatever the user set
 GATE = "python harness/verify.py --no-review"
 TREES = Path(tempfile.gettempdir()) / "harness-copies" / hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
 NOBODY = {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in (("NAME", "harness"), ("EMAIL", "harness@localhost"))}
@@ -29,7 +32,7 @@ Next plan: {"id": "plan-2", "task": "what to decide", "plans": true, "hours": 0.
 
 # ---------- git without touching the user's branch or index ----------
 def git(folder: Path, *args: str, text: str | None = None, env: dict[str, str] | None = None) -> str:
-    r = subprocess.run(["git", "-C", str(folder), *args], input=text, capture_output=True, text=True,
+    r = subprocess.run(["git", "-C", str(folder), *SAME, *args], input=text, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", env={**os.environ, **(env or {})})
     if r.returncode:
         raise RuntimeError(f"git {args[0]}: {r.stderr.strip()[-300:]}")
@@ -55,7 +58,7 @@ def freeze(folder: Path) -> str:
         if current.exists():
             shutil.copy2(current, index)
         env = {"GIT_INDEX_FILE": str(index), **NOBODY}
-        git(folder, "-c", "core.safecrlf=false", "add", "-A", *WORK, env=env)
+        git(folder, "add", "-A", *WORK, env=env)
         tree = git(folder, "write-tree", env=env).strip()
         return git(folder, "commit-tree", tree, "-p", "HEAD", "-m", "harness snapshot", env=env).strip()
 
@@ -77,7 +80,15 @@ def code_version() -> str:
     return hashlib.sha256("\0".join(rows).encode()).hexdigest()[:12]
 
 
-def carry(files: list[str], source: str, folder: Path) -> None:
+def exact(files: list[str], origin: Path, folder: Path) -> None:
+    """Git may check a file out with other line ends than it has in the project; give it its real bytes, so hashes agree."""
+    for a, b in ((origin / f, folder / f) for f in files):
+        if a.is_file() and b.is_file() and a.stat().st_size != b.stat().st_size \
+                and a.read_bytes().replace(b"\r\n", b"\n") == b.read_bytes().replace(b"\r\n", b"\n"):
+            shutil.copyfile(a, b)
+
+
+def carry(files: list[str], source: str, folder: Path, origin: Path | None = None) -> None:
     """Make these files in the folder equal to the snapshot, deletions included."""
     there = set(git(ROOT, "ls-tree", "-r", "--name-only", "-z", source).split("\0"))
     keep = [f for f in files if f in there]
@@ -85,6 +96,8 @@ def carry(files: list[str], source: str, folder: Path) -> None:
         git(folder, "--literal-pathspecs", "restore", f"--source={source}", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul", text="\0".join(keep))
     for f in set(files) - there:
         (folder / f).unlink(missing_ok=True)
+    if origin:
+        exact(keep, origin, folder)
 
 
 # ---------- one copy per attempt ----------
@@ -97,6 +110,13 @@ def link(source: Path, target: Path) -> None:
         target.symlink_to(source, target_is_directory=source.is_dir())
 
 
+def unlock(again: Callable, path: str, _: object) -> None:
+    """Windows does not delete a read-only file; a file still in use stays until the next copy with this name."""
+    with suppress(OSError):
+        os.chmod(path, 0o700)
+        again(path)
+
+
 def close_copy(tree: Path, shares: list[str]) -> None:
     """Remove a copy; links to shared folders go first, and if one cannot be removed the copy stays."""
     if not tree.exists():
@@ -106,17 +126,19 @@ def close_copy(tree: Path, shares: list[str]) -> None:
             target = tree / share
             if os.path.lexists(target):
                 os.rmdir(target) if os.name == "nt" and target.is_dir() else os.unlink(target)
-        git(ROOT, "worktree", "remove", "--force", str(tree))
-    except (OSError, RuntimeError):
-        pass
+    except OSError:
+        return
+    # not "git worktree remove": on Windows it follows folder links and deletes what they point to
+    shutil.rmtree(tree, **{"onexc" if sys.version_info >= (3, 12) else "onerror": unlock})
+    git(ROOT, "worktree", "prune")
 
 
 def open_copy(job: dict, n: int, tries: list[dict], config: dict) -> tuple[Path, str, bool]:
     """Fresh copy of the project as it is now; a retry continues from its last work unless those files changed since."""
     base, tree = freeze(ROOT), TREES / f"{job['id']}-a{n}"
     close_copy(tree, config.get("share", []))
-    git(ROOT, "worktree", "prune")
     git(ROOT, "worktree", "add", "--detach", "--force", str(tree), base)
+    exact(git(tree, "ls-files", "-z").split("\0"), ROOT, tree)
     if (RUNS / "manifest.jsonl").exists():  # the checks of a copy need the finished runs, also when git ignores them
         (tree / "runs").mkdir(exist_ok=True)
         shutil.copy2(RUNS / "manifest.jsonl", tree / "runs")
@@ -151,14 +173,14 @@ def merge(files: list[str], base: str, result: str, tree: Path, gate: Callable[[
         moved, late = names(base, now), []
         if moved and files and not set(moved) & set(files):
             carry(files, result, tree)
-            carry(moved, now, tree)
+            carry(moved, now, tree, ROOT)
             if not gate():
                 return f"passes alone but fails together with newer changes in {', '.join(moved[:8])}"
             late = names(now, freeze(ROOT))
         clash = sorted({*moved, *late} & set(files))
         if clash:
             return f"the project changed the same files meanwhile: {', '.join(clash[:8])}"
-        carry(files, result, ROOT)
+        carry(files, result, ROOT, tree)
         return ""
     finally:
         lock.close()
