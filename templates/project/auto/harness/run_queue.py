@@ -1,6 +1,7 @@
 """Run queued experiments and agent tasks with nobody watching: slots, time limits, retries, resume after a crash."""
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -32,6 +33,43 @@ def result_rows(job: dict) -> list[dict]:
     if not all(isinstance(r, dict) for r in found) or (len(params) > 1 and len(found) != len(params)):
         raise ValueError(f"result.json needs one object per config ({len(params) or 1})")
     return [{**(params[i] if i < len(params) else {}), **r} for i, r in enumerate(found)]
+
+
+def expects_problems(job: dict) -> list[str]:
+    """Shape of the optional "expects": {"metric": name or [names], "rows": count, "denominator": field}."""
+    want = job["expects"]
+    metric = want.get("metric") if isinstance(want, dict) else None
+    names = metric if isinstance(metric, list) else [metric]
+    if not isinstance(want, dict) or not set(want) <= {"metric", "rows", "denominator"} or not names or not all(isinstance(n, str) and n for n in names):
+        return ['expects is {"metric": name or [names], "rows": count, "denominator": field}; only metric is required']
+    out = ["expects checks result.json, so the job needs run"] * (not job.get("run"))
+    if "rows" in want and not (isinstance(want["rows"], int) and not isinstance(want["rows"], bool) and want["rows"] > 0):
+        out.append("expects.rows must be a whole number above 0")
+    if "denominator" in want and not (isinstance(want["denominator"], str) and want["denominator"]):
+        out.append("expects.denominator must be a field name")
+    return out
+
+
+def expectation(job: dict) -> str:
+    """Why result.json does not meet the job's "expects", or nothing."""
+    want, path = job["expects"], JOBS / job["id"] / "result.json"
+    if not path.exists():
+        return "result check failed: result.json is missing"
+    found = result_rows(job)
+    if not found:
+        return "result check failed: result.json has no rows"
+    for name in want["metric"] if isinstance(want["metric"], list) else [want["metric"]]:
+        for i, r in enumerate(found):
+            v = r.get(name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                return f"result check failed: row {i} has no finite {name}"
+    if "rows" in want and len(found) != want["rows"]:
+        return f"result check failed: {len(found)} rows, expected {want['rows']}"
+    for i, r in enumerate(found if "denominator" in want else []):
+        v = r.get(want["denominator"])
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v == 0:
+            return f"result check failed: row {i} has {want['denominator']} {'missing' if v is None else 'of ' + str(v)}"
+    return ""
 
 
 # ---------- state, always derived from the job folders ----------
@@ -104,6 +142,12 @@ def job_problems(job: dict, jobs: dict[str, dict], config: dict) -> list[str]:
     have = config.get("resources", {})
     if job.get("gpus", 0) > len(have.get("gpus", [])):
         out.append(f"asks for {job['gpus']} GPUs; resources.gpus in harness.json lists {len(have.get('gpus', []))}")
+    if "cpu_only" in job and not isinstance(job["cpu_only"], bool):
+        out.append("cpu_only is true or false")
+    if job.get("cpu_only") and (job.get("gpus") or job.get("gpu_gb") is not None):
+        out.append("cpu_only cannot be combined with gpus or gpu_gb")
+    if "expects" in job:
+        out += expects_problems(job)
     if job.get("gpu_gb") is not None and not job.get("gpus"):
         out.append("gpu_gb needs gpus")
     if not (job.get("gpu_gb") in (None, "auto") or (isinstance(job["gpu_gb"], (int, float)) and job["gpu_gb"] > 0)):
@@ -169,6 +213,8 @@ def run_command(job: dict, row: dict, log: IO, lock: IO, env: dict[str, str]) ->
         result_rows(job)
     except ValueError as e:
         return f"unreadable result: {e}"
+    if "expects" in job and (why := expectation(job)):
+        return why
     gate = job.get("done_when")
     code = execute(gate, log, 1, env=env, lock=lock) if gate else 0
     return "" if code == 0 else f"finished, but its check failed (exit {code})"

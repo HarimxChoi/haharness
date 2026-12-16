@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -94,6 +95,27 @@ class ScaffoldTests(unittest.TestCase):
             self.assertIn("already used its 1 test", score("docs/prereg/01.md", "C").stderr)  # a score that was seen counts
             log = [json.loads(line) for line in (target / "runs" / "heldout-log.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual([(r["arm"], r["event"], r["job"]) for r in log], [("A", "start", "final-a"), ("A", "end", "final-a"), ("C", "start", None)])
+
+    def test_concurrent_held_out_calls_share_one_budget_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.scaffold(tmp, "research")
+            (target / "docs" / "prereg" / "01.md").write_text("- Held-out evaluations allowed per arm: 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, "-B", "tools/eval_gate.py", "--write-hashes"], capture_output=True, cwd=target, check=True)
+            go, work = Path(tmp) / "go", "import time; time.sleep(3)"
+            wait = ("import runpy,sys,time,pathlib\nwhile not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.005)\n"
+                    "sys.argv = ['eval_gate.py', *sys.argv[2:]]\nrunpy.run_path('tools/eval_gate.py', run_name='__main__')")
+            procs = [subprocess.Popen([sys.executable, "-B", "-c", wait, str(go), "--prereg", "docs/prereg/01.md", "--arm", "A", "--", sys.executable, "-c", work],
+                                      cwd=target, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            time.sleep(1.5)  # both are waiting at the barrier
+            go.write_text("go", encoding="utf-8")
+            done = [(p.wait(timeout=60), p.stderr.read()) for p in procs]
+            for p in procs:
+                p.stdout.close()
+                p.stderr.close()
+            self.assertEqual(sorted(code for code, _ in done), [0, 2], done)
+            self.assertIn("already used its 1 test", next(err for code, err in done if code == 2))
+            log = [json.loads(line) for line in (target / "runs" / "heldout-log.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(r["arm"], r["event"]) for r in log], [("A", "start"), ("A", "end")])
 
     def scaffold(self, tmp: str, profile: str, *flags: str) -> Path:
         target = Path(tmp) / "proj"

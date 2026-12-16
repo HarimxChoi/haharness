@@ -67,7 +67,7 @@ The `research`, `ml` and `tool` profiles add `harness/`, a small engine of stand
 | `run_queue.py` | Runs experiments and agent tasks unattended: retries, time limits, waiting out rate limits, resume after a crash, sweeps, whole or shared GPUs, packed runs, CPU cores |
 | `agents.py` | Gives each agent task its own copy of the project and merges only work that passes; per-lane agents, stronger agent after a failure, best of several attempts, planning tasks limited to commands you list |
 | `verify.py` | Runs checks in stages, side by side within a stage; skips unchanged ones; prints a few lines; calls a reviewer only after the scripts pass and only for changed files |
-| `compare.py` | Recomputes "A beats B" claims from run records with several tests, corrected for the number of arms tried (needs NumPy and SciPy) |
+| `compare.py` | Recomputes "A beats B" claims from run records with several tests, corrected for the number of arms tried (needs NumPy and SciPy); optional `repeats` (mean, first, last) for repeated runs of a cell and `primary` for preregistered arms judged on their own pairs |
 | `lean_check.py` | Checks claims proved in Lean 4 against a locked statement and lists hidden assumptions (`--lean` adds the package; needs Lean) |
 | `harness_lint.py` | Checks the config: no overlapping lanes, protected files stay protected, supported claims have evidence |
 

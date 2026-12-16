@@ -75,6 +75,8 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(run("attribution_guard.py", bash(f'git commit -m "fix: a" -m "{trailer}"'), self.home).returncode, 2)
         self.assertEqual(run("attribution_guard.py", bash("git checkout -b claude/feature"), self.home).returncode, 2)
         self.assertEqual(run("attribution_guard.py", bash('git commit -m "fix: parser empty header"'), self.home).returncode, 0)
+        for text in ("git branch --show-current | cat; ls .claude/settings.json", "git branch --show-current\nls .claude/settings.json"):
+            self.assertEqual(run("attribution_guard.py", bash(text), self.home).returncode, 0, text)
         self.assertEqual(run("attribution_guard.py", bash("git branch -D codex/old"), self.home).returncode, 0)
 
 

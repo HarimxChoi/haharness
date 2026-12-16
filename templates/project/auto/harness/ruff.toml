@@ -1,0 +1,3 @@
+# Copied code with its own style; the project's linter settings do not apply here.
+exclude = ["*.py"]
+cache-dir = "../.ruff_cache"
