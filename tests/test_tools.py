@@ -158,5 +158,18 @@ class ScaffoldTests(unittest.TestCase):
             self.assertIn("the queue is running", out)
 
 
+class PersonalLintTests(unittest.TestCase):
+    def test_personal_rules_are_added(self) -> None:
+        lint = REPO / "skills" / "ko-report-grounded" / "scripts" / "ko_tone_lint.py"
+        with tempfile.TemporaryDirectory() as d:
+            report, rules = Path(d) / "r.md", Path(d) / "lint.json"
+            report.write_text("banned word here.\n", encoding="utf-8")
+            rules.write_text(json.dumps({"a_hard": {"mine": "banned"}}), encoding="utf-8")
+            for path, expected in ((rules, 1), (Path(d) / "missing.json", None)):
+                out = subprocess.run([sys.executable, str(lint), "--family", "a", "--personal", str(path), str(report)],
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertEqual(json.loads(out)["a_hard"].get("mine"), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@ python install.py               # install for every agent found on this machine
 | Guard hooks (attribution, irreversible actions) | `~/.claude/settings.json` hooks | `~/.codex/hooks.json` |
 | Loop detector, unfinished-todo gate, optional evidence gate | settings hooks | loop detector in `hooks.json` |
 | Subagents | `Explore` on Sonnet, `verifier-runner` on Haiku, `research-verifier` | `verifier-runner`, `research-verifier` TOML agents |
-| Skills (`sota-research`, `auto-loop`, `commit-style`, `recover-mode`, `prevent-mode`, `gepa-reflection`, `live-swe-reflection`) | `~/.claude/skills/` | `~/.agents/skills/` |
+| Skills (`sota-research`, `auto-loop`, `commit-style`, `recover-mode`, `prevent-mode`, `gepa-reflection`, `live-swe-reflection`, `grounded-writing`, `ko-report-grounded`) | `~/.claude/skills/` | `~/.agents/skills/` |
 | Execution rules | permission deny list | `~/.codex/rules/haharness.rules` |
 | Commands, rules, status line | `/commit`, `/reflect`, `/skills`; path-scoped Markdown, Python, LaTeX rules; model, branch, context and cache status line | |
 | Token defaults | default effort, no background suggestion or recap calls, compaction window back to automatic | model-default effort with an escalation profile, compaction limit back to default |
@@ -35,6 +35,7 @@ Everything personal stays outside the repository in `~/.haharness/`:
 | `config.json` | Which agents and modules to install (`guards`, `loop`, `pending_todos`, `evidence`, `statusline`, `tokens`), whether instructions are a managed block or replace the whole file, the Codex escalation profile, and legacy hooks or skills to retire. Created with defaults on first install; see `examples/config.json`. |
 | `local.md` | Your own instruction lines (language, domain, writing routes), appended inside the managed block. See `examples/local.md`. |
 | `claude.settings.json` | Extra Claude Code settings merged after the repo defaults. |
+| `writing/` | Your own writing examples and style rules, read by `grounded-writing` and `ko-report-grounded`. See `examples/writing/README.md`. |
 | `denylist.txt` | Private terms the sanitizer must never let into a public commit. See `examples/denylist.txt`. |
 | `approvals/*.json` | Path-specific approvals for irreversible commands. |
 
